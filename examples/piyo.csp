@@ -1,0 +1,65 @@
+// ConspireScript M0 のお試し
+
+record Bird { name: string }
+record Piyo : Bird { size: Integer }
+record Wall { height: Integer }
+
+method new(t: Type[Piyo], name: string) {
+  Piyo { name: name, size: 1 }
+}
+
+generic speak(x);
+method speak(self: Bird) { self.name + ': ……' }
+method speak(self: Piyo) { self.name + ': ぴよ！' }
+
+method collide(a: Piyo, b: Wall) { 'ぴよっ' }
+method collide(a: Bird, b: Wall) { 'ごつん' }
+method collide :before (a: Piyo, b: _) {
+  console.log('ぶつかる…');
+}
+
+let piyo = Piyo.new('ぴよ');
+console.log(piyo.speak());                 // UFCS: speak(piyo)
+console.log(Bird { name: 'すずめ' }.speak());
+console.log(piyo.collide(Wall { height: 3 }));
+
+// 全部が式
+let label = if eq?(piyo.name, 'ぴよ') { 'ぴよ！' } else { 'ぴよ…' };
+console.log(label);
+
+// with で一部だけ変えた新しいレコード
+let piyo2 = piyo with { name: 'ぴよぴよ', size: piyo.size + 1 };
+console.log(piyo, piyo2);
+
+// is によるパターンマッチ
+if piyo2 is Piyo { name, size } {
+  console.log(name, 'の大きさは', size);
+}
+let maybe = if piyo.size > 10 { 'でかい' };
+if maybe is void { console.log('なかった') } else { console.log(maybe.length) }
+console.log(maybe.orElse('ななし'));
+
+// 数値塔
+console.log(1 / 3 + 1 / 6);
+function fact(n: Integer) { if n <= 1 { 1 } else { n * fact(n - 1) } }
+console.log(fact(30));
+
+// 末尾呼び出し最適化：100 万回の再帰でもスタックは伸びない
+function sum(n, acc) { if zero?(n) { acc } else { sum(n - 1, acc + n) } }
+console.log(sum(1000000, 0));
+
+// let / let! / シャドーイング
+let input = '  42 ';
+let input = input.trim();
+let input = Integer.parse(input);
+let! total = 0;
+for x in [1, 2, 3] {
+  total = total + x * input;
+}
+console.log(total);
+
+// 高階関数とリストのパターン
+let xs = [1, 2, 3, 4, 5].filter(x => even?(x)).map(x => x * x);
+if xs is [first, ...rest] {
+  console.log(first, rest);
+}

@@ -1,0 +1,355 @@
+//! 言語機能の結合テスト。console.log の出力を比べる。
+
+use conspire::diag::Code;
+use conspire::run_capture;
+
+fn run(src: &str) -> String {
+    match run_capture(src) {
+        Ok(out) => out,
+        Err(d) => panic!("失敗しました: {}", d.render_short("test.csp")),
+    }
+}
+
+fn fails_with(src: &str, code: Code) {
+    match run_capture(src) {
+        Ok(out) => panic!("{:?} を期待しましたが成功しました: {}", code, out),
+        Err(d) => assert_eq!(d.code, code, "{}", d.render_short("test.csp")),
+    }
+}
+
+fn runtime_error(src: &str) -> String {
+    match run_capture(src) {
+        Ok(out) => panic!("エラーを期待しましたが成功しました: {}", out),
+        Err(d) => {
+            assert_eq!(d.code, Code::Runtime, "{}", d.render_short("test.csp"));
+            d.args[0].clone()
+        }
+    }
+}
+
+#[test]
+fn if_is_an_expression() {
+    assert_eq!(
+        run("let x = if eq?(1, 1) { 'ぴよ！' } else { 'ぴよ…' }; console.log(x);"),
+        "ぴよ！\n"
+    );
+    assert_eq!(run("let x = if false { 1 }; console.log(x, void?(x));"), "void true\n");
+    assert_eq!(
+        run("console.log(if 1 > 2 { 'a' } else if 2 > 1 { 'b' } else { 'c' });"),
+        "b\n"
+    );
+}
+
+#[test]
+fn blocks_return_last_expression() {
+    assert_eq!(run("let x = { let a = 1; a + 1 }; console.log(x);"), "2\n");
+    assert_eq!(run("let x = { 1; }; console.log(x);"), "void\n");
+}
+
+#[test]
+fn numeric_tower() {
+    assert_eq!(run("console.log(1 / 3 + 1 / 6);"), "1/2\n");
+    assert_eq!(run("console.log(6 / 3, 1 / 3 * 3);"), "2 1\n");
+    assert_eq!(run("console.log(expt(2, 100));"), "1267650600228229401496703205376\n");
+    assert_eq!(run("console.log(0.5 + 1 / 2, 1 / 4 + 0.25);"), "1.0 0.5\n");
+    assert_eq!(
+        run("console.log((1 / 3).WHAT, 3.WHAT, 1.5.WHAT);"),
+        "Rational Integer Float\n"
+    );
+    assert_eq!(
+        run("console.log(expt(2, -2), sqrt(16), numerator(6 / 4), denominator(6 / 4));"),
+        "1/4 4 3 2\n"
+    );
+    assert!(runtime_error("1 / 0;").contains("0 で割りました"));
+}
+
+#[test]
+fn predicates_and_equality() {
+    assert_eq!(
+        run("console.log(eq?('a', 'a'), eq?(1, 1.0), equal?([1, [2]], [1, [2]]), eq?([1], [1]));"),
+        "true false true false\n"
+    );
+    assert_eq!(
+        run("console.log(even?(4), odd?(4), empty?([]), empty?('x'), null?([]));"),
+        "true false true false true\n"
+    );
+}
+
+#[test]
+fn strict_booleans() {
+    fails_with("let count = 1; if count { 1 }", Code::NonBooleanCondition);
+    fails_with("let s = 'x'; while s { 1 }", Code::NonBooleanCondition);
+    fails_with("console.log(1 && true);", Code::NonBooleanCondition);
+    fails_with("console.log(!0);", Code::NonBooleanCondition);
+    assert_eq!(run("console.log(true && !false, false || true);"), "true true\n");
+}
+
+#[test]
+fn js_habits_are_rejected() {
+    fails_with("var x = 1;", Code::Var);
+    fails_with("let a = 1 == 1;", Code::DoubleEquals);
+    fails_with("let a = 1 === 1;", Code::DoubleEquals);
+    fails_with("let a = 1 != 2;", Code::NotEquals);
+    fails_with("let p = new Piyo();", Code::NewOperator);
+    fails_with("let a = true ? 1 : 2;", Code::Ternary);
+    fails_with("let t = typeof x;", Code::TypeofInstanceof);
+    fails_with("let n = null;", Code::NullUndefined);
+    fails_with("let n = undefined;", Code::NullUndefined);
+    fails_with("let s = this;", Code::This);
+    fails_with("let a = x ?? 1;", Code::NullishCoalescing);
+    fails_with("class Piyo {}", Code::Class);
+}
+
+#[test]
+fn let_shadowing_and_let_bang() {
+    assert_eq!(
+        run("let input = ' 42 '; let input = input.trim(); let input = Integer.parse(input); console.log(input + 1);"),
+        "43\n"
+    );
+    assert_eq!(
+        run("let! total = 0; for x in [1, 2, 3] { total = total + x; } console.log(total);"),
+        "6\n"
+    );
+    assert_eq!(run("let! i = 0; while i < 5 { i = i + 1; } console.log(i);"), "5\n");
+    fails_with("let n = 0; n = 1;", Code::LetReassign);
+    assert!(runtime_error("let h: string | void = 1;").contains("string | void"));
+    assert_eq!(
+        run("let h: string | void = if false { 'x' }; console.log(h);"),
+        "void\n"
+    );
+}
+
+#[test]
+fn identifiers_with_question_and_bang() {
+    assert_eq!(
+        run("function big?(n) { n > 10 } console.log(big?(11), !big?(1));"),
+        "true true\n"
+    );
+    assert_eq!(
+        run("let! done = false; function finish!() { done = true; } finish!(); console.log(done);"),
+        "true\n"
+    );
+}
+
+#[test]
+fn records_accessors_and_with() {
+    let src = "
+        record Piyo { name: string, size: Integer }
+        let p = Piyo { name: 'ぴよ', size: 1 };
+        let q = p with { name: 'ぴよぴよ' };
+        console.log(p.name, q.name, q.size, name(q));
+        console.log(p);
+        console.log(equal?(p, Piyo { size: 1, name: 'ぴよ' }), eq?(p, q));
+    ";
+    assert_eq!(
+        run(src),
+        "ぴよ ぴよぴよ 1 ぴよぴよ\nPiyo { name: 'ぴよ', size: 1 }\ntrue false\n"
+    );
+    fails_with(
+        "record P { a: Integer } let p = P { a: 1 }; p.a = 2;",
+        Code::ImmutableRecord,
+    );
+    assert!(runtime_error("record P { a: Integer } let p = P { };").contains("`a` がありません"));
+    assert!(runtime_error("record P { a: Integer } let p = P { a: 1, b: 2 };").contains("`b` はありません"));
+}
+
+#[test]
+fn uniform_access_lets_methods_replace_fields() {
+    let src = "
+        record Order { price: Integer, count: Integer }
+        method total(o: Order) { o.price * o.count }
+        let o = Order { price: 120, count: 3 };
+        console.log(o.total, o.total(), total(o));
+    ";
+    assert_eq!(run(src), "360 360 360\n");
+}
+
+#[test]
+fn new_is_a_generic_function() {
+    let src = "
+        record Piyo { name: string, size: Integer }
+        console.log(Piyo.new('a', 2));
+        method new(t: Type[Piyo], name: string) { Piyo { name: name, size: 1 } }
+        console.log(Piyo.new('ぴよ'), new(Piyo, 'ぴ'));
+    ";
+    assert_eq!(
+        run(src),
+        "Piyo { name: 'a', size: 2 }\nPiyo { name: 'ぴよ', size: 1 } Piyo { name: 'ぴ', size: 1 }\n"
+    );
+}
+
+#[test]
+fn multiple_dispatch_picks_most_specific() {
+    let src = "
+        record Bird { name: string }
+        record Piyo : Bird { size: Integer }
+        record Wall { }
+        generic collide(a, b);
+        method collide(a: Bird, b: Wall) { 'ごつん' }
+        method collide(a: Piyo, b: Wall) { 'ぴよっ' }
+        method collide(a: _, b: _) { '…' }
+        let p = Piyo { name: 'ぴよ', size: 1 };
+        let w = Wall { };
+        console.log(p.collide(w), collide(Bird { name: 'b' }, w), collide(w, p));
+        console.log(p.name, p is Bird, p is Piyo, Bird { name: 'x' } is Piyo);
+    ";
+    assert_eq!(run(src), "ぴよっ ごつん …\nぴよ true true false\n");
+}
+
+#[test]
+fn dispatch_on_builtin_types() {
+    let src = "
+        method describe(x: Integer) { 'integer' }
+        method describe(x: Rational) { 'rational' }
+        method describe(x: Number) { 'number' }
+        method describe(x: string) { 'string' }
+        method describe(x: void) { 'void' }
+        console.log(describe(1), describe(1 / 2), describe(0.5), describe('s'), describe(void));
+    ";
+    assert_eq!(run(src), "integer rational number string void\n");
+    assert!(runtime_error("method f(x: Integer) { x } f('a');").contains("`f(String)`"));
+}
+
+#[test]
+fn ambiguous_dispatch_is_an_error() {
+    let src = "
+        record A { } record B { }
+        method m(x: A, y: _) { 1 }
+        method m(x: _, y: B) { 2 }
+        m(A { }, B { });
+    ";
+    assert!(runtime_error(src).contains("選べません"));
+}
+
+#[test]
+fn functions_cannot_be_extended() {
+    assert!(runtime_error("function f(x) { x } method f(x: Integer) { x }").contains("function"));
+    assert!(runtime_error("function double(x: Integer) { x * 2 } double('a');").contains("Integer"));
+}
+
+#[test]
+fn method_combination() {
+    let src = "
+        record Piyo { name: string }
+        method speak(p: Piyo) { console.log('primary'); 'ぴよ' }
+        method speak :before (p: Piyo) { console.log('before'); }
+        method speak :after (p: Piyo) { console.log('after'); }
+        method speak :around (p: Piyo) {
+            console.log('around in');
+            let r = callNextMethod();
+            console.log('around out');
+            r + '！'
+        }
+        console.log(Piyo { name: 'p' }.speak());
+    ";
+    assert_eq!(run(src), "around in\nbefore\nprimary\nafter\naround out\nぴよ！\n");
+}
+
+#[test]
+fn call_next_method_walks_up() {
+    let src = "
+        record Bird { name: string }
+        record Piyo : Bird { }
+        method speak(b: Bird) { 'ちゅん' }
+        method speak(p: Piyo) { 'ぴよ/' + callNextMethod() }
+        console.log(Piyo { name: 'p' }.speak());
+    ";
+    assert_eq!(run(src), "ぴよ/ちゅん\n");
+}
+
+#[test]
+fn pattern_matching_with_is() {
+    let src = "
+        record Piyo { name: string, size: Integer }
+        let p = Piyo { name: 'ぴよ', size: 3 };
+        if p is Piyo { name, size: s } { console.log(name, s); }
+        if p is Piyo q { console.log(q.size); }
+        if p is Piyo { console.log('piyo'); }
+        let h = if false { 'x' };
+        if h is void { console.log('なかった'); } else { console.log(h.length); }
+        let h2 = if true { 'xyz' };
+        if h2 is string s { console.log(s.length); }
+        if [1, 2, 3] is [a, ...rest] { console.log(a, rest); }
+        if [1, 2] is [a, b, c] { console.log('no'); } else { console.log('len'); }
+        if p is Piyo { size: 3 } && p.name.length > 1 { console.log('both'); }
+        console.log(p is Piyo { size: 4 });
+    ";
+    assert_eq!(run(src), "ぴよ 3\n3\npiyo\nなかった\n3\n1 [2, 3]\nlen\nboth\nfalse\n");
+}
+
+#[test]
+fn or_else_replaces_logical_or() {
+    assert_eq!(
+        run("let n = if false { 'x' }; console.log(n.orElse('ななし'), 'あ'.orElse('ななし'));"),
+        "ななし あ\n"
+    );
+}
+
+#[test]
+fn tail_calls_do_not_grow_the_stack() {
+    assert_eq!(
+        run(
+            "function loop(n, acc) { if zero?(n) { acc } else { loop(n - 1, acc + 1) } } console.log(loop(300000, 0));"
+        ),
+        "300000\n"
+    );
+    // 総称関数どうしの相互再帰も末尾呼び出し
+    let src = "
+        method ev?(n: Integer) { if zero?(n) { true } else { od?(n - 1) } }
+        method od?(n: Integer) { if zero?(n) { false } else { ev?(n - 1) } }
+        console.log(ev?(200001));
+    ";
+    assert_eq!(run(src), "false\n");
+}
+
+#[test]
+fn lambdas_and_higher_order() {
+    assert_eq!(
+        run("console.log([1, 2, 3].map(x => x * 2), [1, 2, 3, 4].filter((x) => even?(x)));"),
+        "[2, 4, 6] [2, 4]\n"
+    );
+    assert_eq!(
+        run("console.log([1, 2, 3].reduce(0, (a, x) => a + x), range(3), [3, 1, 2].sort());"),
+        "6 [0, 1, 2] [1, 2, 3]\n"
+    );
+    assert_eq!(
+        run("let add = function (a, b) { a + b }; console.log(add(1, 2));"),
+        "3\n"
+    );
+    assert_eq!(
+        run("function adder(n) { x => x + n } let add3 = adder(3); console.log(add3(4));"),
+        "7\n"
+    );
+}
+
+#[test]
+fn strings() {
+    assert_eq!(
+        run("console.log('ぴよ: ' + 'ぴよ', 'abc'.length, 'a,b'.split(','), ['a', 'b'].join('-'));"),
+        "ぴよ: ぴよ 3 ['a', 'b'] a-b\n"
+    );
+    assert_eq!(run("console.log(1.toString() + '個');"), "1個\n");
+    assert!(runtime_error("'a' + 1;").contains("toString"));
+}
+
+#[test]
+fn interrogate_vocabulary() {
+    let src = "
+        record Piyo { name: string }
+        method speak(p: Piyo) { 'ぴよ' }
+        console.log(Piyo { name: 'a' }.WHAT, 1.WHAT, speak.WHERE, Piyo.WHERE);
+        console.log(speak.HOW);
+    ";
+    assert_eq!(
+        run(src),
+        "Piyo Integer test.csp:3 test.csp:2\n['speak(Piyo)  @ test.csp:3']\n"
+    );
+}
+
+#[test]
+fn const_is_an_alias_of_let() {
+    assert_eq!(
+        run("const label = if eq?(1, 1) { 'ぴよ！' } else { 'ぴよ…' }; console.log(label);"),
+        "ぴよ！\n"
+    );
+}
