@@ -1,0 +1,280 @@
+//! constable（巡査）の診断。
+//!
+//! 普段は地味な `error:` を一行だけ出し、`--check=constable` のときだけ
+//! 日本語で詳しい事情とヒントを出す。`conspire interrogate C0001` で
+//! エラー番号ごとの説明も引ける。
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Code {
+    Syntax,
+    Runtime,
+    Var,
+    DoubleEquals,
+    NotEquals,
+    NewOperator,
+    Ternary,
+    TypeofInstanceof,
+    NullUndefined,
+    This,
+    LetReassign,
+    NonBooleanCondition,
+    NullishCoalescing,
+    ImmutableRecord,
+    Class,
+}
+
+impl Code {
+    pub fn number(self) -> &'static str {
+        match self {
+            Code::Syntax => "C0000",
+            Code::Var => "C0001",
+            Code::DoubleEquals => "C0002",
+            Code::NotEquals => "C0003",
+            Code::NewOperator => "C0004",
+            Code::Ternary => "C0005",
+            Code::TypeofInstanceof => "C0006",
+            Code::NullUndefined => "C0007",
+            Code::This => "C0008",
+            Code::LetReassign => "C0009",
+            Code::NonBooleanCondition => "C0010",
+            Code::NullishCoalescing => "C0011",
+            Code::ImmutableRecord => "C0012",
+            Code::Class => "C0013",
+            Code::Runtime => "C1000",
+        }
+    }
+
+    pub fn all() -> &'static [Code] {
+        &[
+            Code::Var,
+            Code::DoubleEquals,
+            Code::NotEquals,
+            Code::NewOperator,
+            Code::Ternary,
+            Code::TypeofInstanceof,
+            Code::NullUndefined,
+            Code::This,
+            Code::LetReassign,
+            Code::NonBooleanCondition,
+            Code::NullishCoalescing,
+            Code::ImmutableRecord,
+            Code::Class,
+        ]
+    }
+
+    pub fn from_number(n: &str) -> Option<Code> {
+        Code::all().iter().copied().find(|c| c.number().eq_ignore_ascii_case(n))
+    }
+
+    /// 普段の一行メッセージ（`{}` は arg で置き換える）
+    fn short(self) -> &'static str {
+        match self {
+            Code::Var => "`var` is not supported. Use `let`.",
+            Code::DoubleEquals => "`{}` is not supported. Use `eq?` / `equal?`.",
+            Code::NotEquals => "`{}` is not supported. Use `!equal?(a, b)`.",
+            Code::NewOperator => "`new {}(...)` is not supported. Use `{}.new(...)`.",
+            Code::Ternary => "`? :` is not supported. Use `if cond { a } else { b }`.",
+            Code::TypeofInstanceof => "`{}` is not supported. Use `x.WHAT` or `x is T`.",
+            Code::NullUndefined => "`{}` is not supported. Use `void`.",
+            Code::This => "`this` is not supported. Name the receiver as a parameter.",
+            Code::LetReassign => "cannot assign twice to `{}`. Declare it with `let!` or shadow it with `let`.",
+            Code::NonBooleanCondition => "condition must be a Boolean, found {}.",
+            Code::NullishCoalescing => "`??` is not supported. Use `x.orElse(default)`.",
+            Code::ImmutableRecord => "records are immutable. Use `{} with { field: value }`.",
+            Code::Class => "`class` needs corpse, which is not implemented yet. Use `record` and `method`.",
+            Code::Syntax | Code::Runtime => "{}",
+        }
+    }
+
+    /// `--check=constable` のときの詳しい説明
+    fn long(self) -> &'static str {
+        match self {
+            Code::Var => {
+                "`var` は知らない子です。\nConspireScript では変数の宣言に `let` を使います。\nJS の `var` は関数スコープで巻き上げも起きるので、\nConspireScript では採用していません。"
+            }
+            Code::DoubleEquals => {
+                "`{}` は知らない子です。\nJS の `==` は型変換の規則が複雑で、小石の産地です。\nConspireScript では比較を3段階の述語で書きます。\n  eq?(a, b)     同じものか\n  eqv?(a, b)    同じ値か（数値は型まで同じ）\n  equal?(a, b)  構造まで同じか"
+            }
+            Code::NotEquals => "`{}` は知らない子です。\n否定は述語に `!` を付けて書きます。",
+            Code::NewOperator => {
+                "`new` 演算子は廃止しました。\n`{}.new(...)` は `new({}, ...)` の書き換えで、`new` は普通の総称関数です。\n初期化を変えたければ `method new(t: Type[{}], ...)` を足してください。"
+            }
+            Code::Ternary => {
+                "三項演算子 `? :` は廃止しました。\n`if` は式なので、そのまま値を返せます。\n`?` は識別子の末尾（`empty?` など）にだけ使えます。"
+            }
+            Code::TypeofInstanceof => {
+                "`{}` は知らない子です。\n型を知りたいときは `x.WHAT`、判定したいときは `x is T` を使います。"
+            }
+            Code::NullUndefined => {
+                "`{}` は知らない子です。\nConspireScript には「ない」を表す値が `void` ひとつだけあります。"
+            }
+            Code::This => {
+                "`this` は存在しません。\n振る舞いはレコードの外の総称関数に置き、受け手は普通の引数として名前を付けます。\n  method speak(self: Piyo) { ... }"
+            }
+            Code::LetReassign => {
+                "`{}` は `let` で宣言されているので、再代入できません。\n本当に再代入が必要なら `let!` で宣言してください。\n新しい値に同じ名前を付けたいだけなら、`let` でシャドーイングできます。"
+            }
+            Code::NonBooleanCondition => {
+                "条件には Boolean しか書けません（ここでは {} でした）。\nConspireScript には truthy / falsy がありません。\n`if count > 0` や `if !empty?(xs)` のように書いてください。"
+            }
+            Code::NullishCoalescing => {
+                "`??` は採用していません（識別子末尾の `?` とぶつかって読みにくいため）。\n代わりに総称関数 `orElse` を使います。"
+            }
+            Code::ImmutableRecord => "レコードは不変です。\n一部だけ変えたいときは、新しいレコードを作ってください。",
+            Code::Class => {
+                "`class` は OOP ライブラリ corpse のマクロで提供する予定ですが、まだありません。\n今は `record` と `method` で書いてください。"
+            }
+            Code::Syntax | Code::Runtime => "{}",
+        }
+    }
+
+    fn hint(self) -> Option<&'static str> {
+        match self {
+            Code::Var => Some("let {src}"),
+            Code::DoubleEquals => Some("equal?(a, b)"),
+            Code::NotEquals => Some("!equal?(a, b)"),
+            Code::Ternary => Some("if cond { a } else { b }"),
+            Code::NullishCoalescing => Some("x.orElse(default)"),
+            Code::LetReassign => Some("let! {} = ..."),
+            Code::ImmutableRecord => Some("let {} = {} with { field: value };"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Diagnostic {
+    pub code: Code,
+    pub line: u32,
+    pub col: u32,
+    pub len: usize,
+    pub args: Vec<String>,
+}
+
+impl Diagnostic {
+    pub fn new(code: Code, line: u32, col: u32, len: usize) -> Self {
+        Diagnostic {
+            code,
+            line,
+            col,
+            len,
+            args: vec![],
+        }
+    }
+    pub fn syntax(msg: &str, line: u32, col: u32) -> Self {
+        Diagnostic::new(Code::Syntax, line, col, 1).arg(msg)
+    }
+    pub fn runtime(msg: impl Into<String>, line: u32) -> Self {
+        Diagnostic {
+            code: Code::Runtime,
+            line,
+            col: 0,
+            len: 0,
+            args: vec![msg.into()],
+        }
+    }
+    pub fn arg(mut self, a: &str) -> Self {
+        self.args.push(a.to_string());
+        self
+    }
+
+    fn fill(&self, template: &str) -> String {
+        let mut out = String::new();
+        let mut rest = template;
+        let mut i = 0;
+        while let Some(p) = rest.find("{}") {
+            out.push_str(&rest[..p]);
+            let a = self.args.get(i).or(self.args.last()).cloned().unwrap_or_default();
+            out.push_str(&a);
+            i += 1;
+            rest = &rest[p + 2..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    pub fn is_runtime(&self) -> bool {
+        self.code == Code::Runtime
+    }
+
+    /// 普段の出力
+    pub fn render_short(&self, file: &str) -> String {
+        let label = match self.code {
+            Code::Runtime => "陰謀が露見しました",
+            _ => "error",
+        };
+        let num = match self.code {
+            Code::Syntax | Code::Runtime => String::new(),
+            c => format!("[{}]", c.number()),
+        };
+        let loc = if self.col > 0 {
+            format!("{}:{}:{}", file, self.line, self.col)
+        } else if self.line > 0 {
+            format!("{}:{}", file, self.line)
+        } else {
+            file.to_string()
+        };
+        format!("{}{}: {}\n  --> {}", label, num, self.fill(self.code.short()), loc)
+    }
+
+    /// `--check=constable` の出力
+    pub fn render_constable(&self, file: &str, src: &str) -> String {
+        let mut out = format!("constable: {}\n", self.fill(self.code.long()));
+        if self.line > 0 {
+            if let Some(text) = src.lines().nth(self.line as usize - 1) {
+                let gutter = format!("{:>3} | ", self.line);
+                out.push_str(&format!("\n{}{}\n", gutter, text));
+                if self.col > 0 {
+                    let pad: String = text
+                        .chars()
+                        .take(self.col as usize - 1)
+                        .map(|c| {
+                            if c == '\t' {
+                                '\t'
+                            } else if c.is_ascii() {
+                                ' '
+                            } else {
+                                '　'
+                            }
+                        })
+                        .collect();
+                    out.push_str(&format!(
+                        "{}{}{}\n",
+                        " ".repeat(gutter.len()),
+                        pad,
+                        "^".repeat(self.len.max(1))
+                    ));
+                }
+                if let Some(h) = self.code.hint() {
+                    let src_after = text.chars().skip(self.col as usize - 1 + self.len).collect::<String>();
+                    let h = self.fill(h).replace("{src}", src_after.trim());
+                    out.push_str(&format!("  ヒント: {}\n", h));
+                }
+            }
+        }
+        out.push_str(&format!(
+            "  ({} / 詳しくは `conspire interrogate {}`)",
+            file,
+            self.code.number()
+        ));
+        out
+    }
+}
+
+/// `conspire interrogate C0001`
+pub fn explain(number: &str) -> Option<String> {
+    let code = Code::from_number(number)?;
+    let d = Diagnostic {
+        code,
+        line: 0,
+        col: 0,
+        len: 0,
+        args: vec!["…".into()],
+    };
+    Some(format!(
+        "{}: {}\n\n{}",
+        code.number(),
+        d.fill(code.short()),
+        d.fill(code.long())
+    ))
+}
