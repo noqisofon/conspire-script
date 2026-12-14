@@ -81,7 +81,7 @@ impl Code {
             Code::NonBooleanCondition => "condition must be a Boolean, found {}.",
             Code::NullishCoalescing => "`??` is not supported. Use `x.orElse(default)`.",
             Code::ImmutableRecord => "records are immutable. Use `{} with { field: value }`.",
-            Code::Class => "`class` needs corpse, which is not implemented yet. Use `record` and `method`.",
+            Code::Class => "`class` comes from corpse. Add `import corpse;`, or use `record` and `method`.",
             Code::Syntax | Code::Runtime => "{}",
         }
     }
@@ -122,7 +122,7 @@ impl Code {
             }
             Code::ImmutableRecord => "レコードは不変です。\n一部だけ変えたいときは、新しいレコードを作ってください。",
             Code::Class => {
-                "`class` は OOP ライブラリ corpse のマクロで提供する予定ですが、まだありません。\n今は `record` と `method` で書いてください。"
+                "`class` は言語の中核ではなく、OOP ライブラリ corpse のマクロです。\n使うときはファイルの先頭で `import corpse;` してください。\ncorpse の `class` は `record` と `method` に展開されるので、直接そう書いてもかまいません。"
             }
             Code::Syntax | Code::Runtime => "{}",
         }
@@ -137,6 +137,7 @@ impl Code {
             Code::NullishCoalescing => Some("x.orElse(default)"),
             Code::LetReassign => Some("let! {} = ..."),
             Code::ImmutableRecord => Some("let {} = {} with { field: value };"),
+            Code::Class => Some("import corpse;"),
             _ => None,
         }
     }
@@ -170,11 +171,11 @@ impl Diagnostic {
             line,
             col: 0,
             len: 0,
-            args: vec![msg.into()],
+            args: vec![crate::macros::strip_marks_in(&msg.into())],
         }
     }
     pub fn arg(mut self, a: &str) -> Self {
-        self.args.push(a.to_string());
+        self.args.push(crate::macros::strip_marks_in(a));
         self
     }
 

@@ -44,6 +44,8 @@ pub struct Interp {
     pub module: String,
     /// テスト用：Some なら console.log の出力をここに溜める
     pub captured: Option<String>,
+    /// 定義済みのマクロ（REPL では入力をまたいで使える）
+    pub macros: Rc<crate::macros::MacroTable>,
 }
 
 /// インタプリタを捨てたら、グローバルと prelude の表を空にしてから回収する。
@@ -113,6 +115,7 @@ impl Interp {
             globals,
             module: module.to_string(),
             captured: None,
+            macros: crate::macros::MacroTable::new(),
         };
         crate::builtins::install(&mut it);
         it

@@ -1,0 +1,32 @@
+// マクロと corpse の class
+import corpse;
+
+// 条件が false のときだけ実行する
+macro unless {
+  ($cond:expr $body:block) => { if !$cond $body }
+}
+
+// 衛生的：テンプレートの tmp は呼び出し側の tmp とぶつからない
+macro swap {
+  { ($a:ident, $b:ident) } => { let tmp = $a; let $a = $b; let $b = tmp; }
+}
+
+record Bird { wings: Integer }
+
+class Piyo extends Bird {
+  name: string;
+  speak(self) { 'ぴよ！ わたしは' + self.name }
+  feed(self, food: string) { self.name + 'は' + food + 'を食べた' }
+}
+
+let piyo = Piyo { wings: 2, name: 'ぴーちゃん' };
+console.log(piyo.speak());
+console.log(piyo.feed('メロンパン'));
+
+let hungry = false;
+unless hungry { console.log('おなかいっぱい'); }
+
+let tmp = 'さき';
+let other = 'あと';
+swap(tmp, other);
+console.log(tmp, other);
