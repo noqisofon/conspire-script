@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::rc::Rc;
 
-pub type Env = Rc<Scope>;
+pub use dumpster::unsync::Gc;
+use dumpster::{TraceWith, Visitor};
+
+pub type Env = Gc<Scope>;
 
 pub struct Binding {
     pub value: Value,
@@ -29,7 +32,8 @@ pub struct Scope {
 
 impl Scope {
     pub fn new(parent: Option<Env>) -> Env {
-        Rc::new(Scope {
+        live::inc(&live::SCOPES);
+        Gc::new(Scope {
             vars: RefCell::new(HashMap::new()),
             funcs: RefCell::new(HashMap::new()),
             parent,
@@ -123,6 +127,16 @@ pub struct Record {
     pub values: Vec<Value>,
 }
 
+/// リストの中身。`Vec<Value>` と同じように使える（生存数を数えるための包み）
+pub struct ListData(Vec<Value>);
+
+impl std::ops::Deref for ListData {
+    type Target = Vec<Value>;
+    fn deref(&self) -> &Vec<Value> {
+        &self.0
+    }
+}
+
 pub struct Closure {
     pub name: String,
     pub params: Vec<Param>,
@@ -137,7 +151,7 @@ pub type NativeFn = fn(&mut crate::interp::Interp, &[Value], u32) -> Result<Valu
 
 #[derive(Clone)]
 pub enum Imp {
-    Closure(Rc<Closure>),
+    Closure(Gc<Closure>),
     Native(NativeFn),
     /// レコードのアクセサ（フィールドの位置）
     Accessor(usize),
@@ -174,7 +188,7 @@ pub struct Generic {
 
 /// `callNextMethod` の続き
 pub struct NextMethod {
-    pub generic: Rc<Generic>,
+    pub generic: Gc<Generic>,
     pub args: Vec<Value>,
     pub arounds: Vec<Method>,
     pub befores: Vec<Method>,
@@ -190,19 +204,29 @@ pub enum Value {
     Rat(BigRational),
     Float(f64),
     Str(Rc<str>),
-    List(Rc<Vec<Value>>),
-    Record(Rc<Record>),
+    List(Gc<ListData>),
+    Record(Gc<Record>),
     Type(Rc<TypeInfo>),
-    Closure(Rc<Closure>),
-    Generic(Rc<Generic>),
+    Closure(Gc<Closure>),
+    Generic(Gc<Generic>),
     Native(&'static str, NativeFn),
-    Next(Rc<NextMethod>),
+    Next(Gc<NextMethod>),
     Console,
 }
 
 impl Value {
     pub fn str(s: &str) -> Value {
         Value::Str(Rc::from(s))
+    }
+
+    pub fn list(xs: Vec<Value>) -> Value {
+        live::inc(&live::OTHERS);
+        Value::List(Gc::new(ListData(xs)))
+    }
+
+    pub fn record(ty: Rc<TypeInfo>, values: Vec<Value>) -> Value {
+        live::inc(&live::OTHERS);
+        Value::Record(Gc::new(Record { ty, values }))
     }
 
     /// 有理数を正規化（分母 1 なら整数に）
@@ -317,5 +341,187 @@ pub fn format_float(f: f64) -> String {
         format!("{:.1}", f)
     } else {
         format!("{}", f)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ゴミ集め（dumpster の循環回収つき参照カウント）
+//
+// 環境・クロージャ・総称関数・レコード・リストは `Gc` で持つ。`Gc` は普段は
+// `Rc` と同じく参照カウントで解放し、循環（環境 ⇄ クロージャなど）は
+// dumpster がときどき辿って回収する。辿り方を教えるのが下の `TraceWith`。
+// `Gc` を含まない部品（`Rc<str>`・`Rc<TypeInfo>`・`Rc<Expr>`・数値）は辿らない。
+// ---------------------------------------------------------------------------
+
+/// `Gc` を一つも含まない型に、何もしない `TraceWith` を付ける
+macro_rules! trace_nothing {
+    ($($t:ty),*) => {
+        $(unsafe impl<V: Visitor> TraceWith<V> for $t {
+            fn accept(&self, _: &mut V) -> Result<(), ()> {
+                Ok(())
+            }
+        })*
+    };
+}
+trace_nothing!(TypeInfo, Spec);
+
+unsafe impl<V: Visitor> TraceWith<V> for Value {
+    fn accept(&self, v: &mut V) -> Result<(), ()> {
+        match self {
+            Value::List(xs) => xs.accept(v),
+            Value::Record(r) => r.accept(v),
+            Value::Closure(c) => c.accept(v),
+            Value::Generic(g) => g.accept(v),
+            Value::Next(n) => n.accept(v),
+            Value::Void
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Rat(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::Type(_)
+            | Value::Native(..)
+            | Value::Console => Ok(()),
+        }
+    }
+}
+
+unsafe impl<V: Visitor> TraceWith<V> for Binding {
+    fn accept(&self, v: &mut V) -> Result<(), ()> {
+        self.value.accept(v)
+    }
+}
+
+unsafe impl<V: Visitor> TraceWith<V> for Scope {
+    fn accept(&self, v: &mut V) -> Result<(), ()> {
+        // 親を先に辿る：dumpster は `Gc` を一つ見つけた時点で「Gc を含む」と判断するので、
+        // 表を総なめせずに済む。借用中の RefCell は Err になり、「まだ生きている」と見なされる（安全側）
+        self.parent.accept(v)?;
+        self.vars.accept(v)?;
+        self.funcs.accept(v)
+    }
+}
+
+unsafe impl<V: Visitor> TraceWith<V> for Closure {
+    fn accept(&self, v: &mut V) -> Result<(), ()> {
+        self.env.accept(v)
+    }
+}
+
+unsafe impl<V: Visitor> TraceWith<V> for Record {
+    fn accept(&self, v: &mut V) -> Result<(), ()> {
+        self.values.accept(v)
+    }
+}
+
+unsafe impl<V: Visitor> TraceWith<V> for ListData {
+    fn accept(&self, v: &mut V) -> Result<(), ()> {
+        self.0.accept(v)
+    }
+}
+
+unsafe impl<V: Visitor> TraceWith<V> for Imp {
+    fn accept(&self, v: &mut V) -> Result<(), ()> {
+        match self {
+            Imp::Closure(c) => c.accept(v),
+            Imp::Native(_) | Imp::Accessor(_) => Ok(()),
+        }
+    }
+}
+
+unsafe impl<V: Visitor> TraceWith<V> for Method {
+    fn accept(&self, v: &mut V) -> Result<(), ()> {
+        self.imp.accept(v)
+    }
+}
+
+unsafe impl<V: Visitor> TraceWith<V> for Generic {
+    fn accept(&self, v: &mut V) -> Result<(), ()> {
+        self.methods.accept(v)
+    }
+}
+
+unsafe impl<V: Visitor> TraceWith<V> for NextMethod {
+    fn accept(&self, v: &mut V) -> Result<(), ()> {
+        self.generic.accept(v)?;
+        self.args.accept(v)?;
+        self.arounds.accept(v)?;
+        self.befores.accept(v)?;
+        self.primaries.accept(v)?;
+        self.afters.accept(v)
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        live::dec(&live::SCOPES);
+    }
+}
+
+impl Drop for Closure {
+    fn drop(&mut self) {
+        live::dec(&live::CLOSURES);
+    }
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        live::dec(&live::OTHERS);
+    }
+}
+
+impl Drop for ListData {
+    fn drop(&mut self) {
+        live::dec(&live::OTHERS);
+    }
+}
+
+/// 生きている環境とクロージャの数（リークのテスト用）。スレッドごとに数える
+pub mod live {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+
+    thread_local! {
+        pub static SCOPES: Cell<usize> = const { Cell::new(0) };
+        pub static CLOSURES: Cell<usize> = const { Cell::new(0) };
+        /// レコードとリスト（自動回収の間隔を決めるのに使う）
+        pub static OTHERS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn inc(k: &'static LocalKey<Cell<usize>>) {
+        k.with(|c| c.set(c.get() + 1));
+    }
+    pub(crate) fn dec(k: &'static LocalKey<Cell<usize>>) {
+        k.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+
+    pub fn scopes() -> usize {
+        SCOPES.with(|c| c.get())
+    }
+    pub fn closures() -> usize {
+        CLOSURES.with(|c| c.get())
+    }
+    /// 自動回収の間隔の下限（`Gc` をこの回数捨てるまでは回収しない）
+    pub const MIN_COLLECT_INTERVAL: usize = 1 << 12;
+
+    /// 自動回収の条件：前回から捨てた `Gc` の数が、生きているオブジェクトの 2 倍
+    /// （下限 [`MIN_COLLECT_INTERVAL`]）を超えたら回収する。回収は生きているものを辿るので、
+    /// 間隔をヒープの大きさに比例させれば償却 O(1) になる。
+    ///
+    /// dumpster の既定の条件（`n_gcs_existing` を使う）は使わない。dumpster 2.1.0 では
+    /// 循環を回収しても `n_gcs_existing` が減らず、回収の間隔がどんどん開いて
+    /// 結局メモリが増え続けるため（80 万回のループで 600MB 超）。
+    fn collect_condition(info: &dumpster::unsync::CollectInfo) -> bool {
+        let objects = scopes() + closures() + OTHERS.with(|c| c.get());
+        info.n_gcs_dropped_since_last_collect() > MIN_COLLECT_INTERVAL.max(objects * 2)
+    }
+
+    pub(crate) fn install_collect_condition() {
+        dumpster::unsync::set_collect_condition(collect_condition);
+    }
+
+    /// 循環も含めて、今回収できるものを全部回収する
+    pub fn collect() {
+        dumpster::unsync::collect();
     }
 }

@@ -19,7 +19,7 @@ fn add(it: &mut Interp, name: &str, specs: Vec<Spec>, variadic: bool, f: NativeF
         _ => None,
     };
     let g = g.unwrap_or_else(|| {
-        let g = Rc::new(Generic {
+        let g = Gc::new(Generic {
             name: name.to_string(),
             methods: Default::default(),
             pure: false,
@@ -53,14 +53,14 @@ fn s(v: &Value) -> &str {
         _ => unreachable!(),
     }
 }
-fn list(v: &Value) -> &Rc<Vec<Value>> {
+fn list(v: &Value) -> &Gc<crate::value::ListData> {
     match v {
         Value::List(xs) => xs,
         _ => unreachable!(),
     }
 }
 fn list_of(xs: Vec<Value>) -> Value {
-    Value::List(Rc::new(xs))
+    Value::list(xs)
 }
 fn truthy(v: Value, what: &str, line: u32) -> R<bool> {
     match v {
@@ -92,11 +92,11 @@ pub fn eq(a: &Value, b: &Value) -> bool {
         (Value::Void, Value::Void) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
-        (Value::List(x), Value::List(y)) => Rc::ptr_eq(x, y) || (x.is_empty() && y.is_empty()),
-        (Value::Record(x), Value::Record(y)) => Rc::ptr_eq(x, y),
+        (Value::List(x), Value::List(y)) => Gc::ptr_eq(x, y) || (x.is_empty() && y.is_empty()),
+        (Value::Record(x), Value::Record(y)) => Gc::ptr_eq(x, y),
         (Value::Type(x), Value::Type(y)) => Rc::ptr_eq(x, y),
-        (Value::Closure(x), Value::Closure(y)) => Rc::ptr_eq(x, y),
-        (Value::Generic(x), Value::Generic(y)) => Rc::ptr_eq(x, y),
+        (Value::Closure(x), Value::Closure(y)) => Gc::ptr_eq(x, y),
+        (Value::Generic(x), Value::Generic(y)) => Gc::ptr_eq(x, y),
         (Value::Native(x, _), Value::Native(y, _)) => x == y,
         (Value::Console, Value::Console) => true,
         _ => false,
@@ -296,10 +296,7 @@ pub fn install(it: &mut Interp) {
             );
         }
         let _ = it;
-        Ok(Value::Record(Rc::new(Record {
-            ty: t,
-            values: a[1..].to_vec(),
-        })))
+        Ok(Value::record(t, a[1..].to_vec()))
     });
 
     // ---- 文字列にする
@@ -566,7 +563,7 @@ pub fn install(it: &mut Interp) {
         Ok(list_of(list(&a[0]).iter().skip(1).cloned().collect()))
     });
     add(it, "push", vec![list_t.clone(), any.clone()], false, |_, a, _| {
-        let mut v = list(&a[0]).as_ref().clone();
+        let mut v = list(&a[0]).to_vec();
         v.push(a[1].clone());
         Ok(list_of(v))
     });
@@ -586,7 +583,7 @@ pub fn install(it: &mut Interp) {
         Ok(Value::Bool(list(&a[0]).iter().any(|x| equal(x, &a[1]))))
     });
     add(it, "sort", vec![list_t.clone()], false, |it, a, line| {
-        let mut v = list(&a[0]).as_ref().clone();
+        let mut v = list(&a[0]).to_vec();
         let mut failure = None;
         v.sort_by(|x, y| match it.compare(x, y, line) {
             Ok(o) => o,
