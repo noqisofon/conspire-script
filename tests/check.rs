@@ -599,6 +599,11 @@ fn imported_records_are_checked_too() {
     )
     .unwrap();
     assert_eq!(ok, "Bone { name: 'a', size: void } Bone { id: 1 }\n");
+    // 外側に同じ名前が無ければ、関数の中にしかないレコードは外から使えない
+    rejects(
+        "function f() { record Zed { id: Integer }; Zed { id: 1 } }\nZed { nope: 1 };",
+        Code::Undefined,
+    );
     // 省略できるフィールドを読むときは void の確認が要る
     let e = conspire::run_capture_in(main, "import 'bone';\nlet b = Bone { name: 'a' };\nb.size + 1;").unwrap_err();
     assert_eq!(e.code, Code::MaybeVoid);

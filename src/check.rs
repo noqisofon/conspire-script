@@ -1309,7 +1309,17 @@ impl<'a> Checker<'a> {
         // 定義かもしれない。外側に同じ名前の型（import したレコードなど）があるかもしれないので黙る
         let lexical = self.frames.iter().any(|f| f.declared.contains(name));
         let (ty, defs): RecordTy = match self.records.get(name) {
-            Some(Some(_)) if !lexical => return Ty::Any,
+            Some(Some(_)) if !lexical => {
+                // 外側にも同じ名前が無いと分かれば、実行時に「型はありません」になる
+                if !self.frames.iter().any(|f| f.vars.contains_key(name))
+                    && self.it.globals.lookup(name).is_none()
+                    && self.quiet == 0
+                {
+                    let sugg = self.suggest(name, self.type_names());
+                    self.report_undefined(name, sugg, e.line, e.col);
+                }
+                return Ty::Any;
+            }
             Some(Some(r)) => r.clone(),
             // 同じ名前のレコードが二つあるなど
             Some(None) => return Ty::Any,
