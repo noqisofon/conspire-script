@@ -266,6 +266,8 @@ union と相性が悪く、全部の式に型を付けようとすると誤検�
 
 2026-12-14 に入れた（`src/strings.rs`、テストは `tests/strings.rs`）。利用者の指示は
 「考え方は SRFI、名前は JS の String 風」。
+今は prelude に入っている。モジュールが入ったら、暗黙に import される `conspire.base` の一部にする
+（R7RS の `(scheme base)` 風。明示的に import した名前の方が優先される。2026-12-14 利用者の方針）。
 
 **下敷きにした SRFI は 152**（R7RS 向けに整理された添字ベースの文字列ライブラリ）。
 
