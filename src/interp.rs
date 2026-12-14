@@ -20,6 +20,19 @@ pub enum Flow {
     Tail(Value, Vec<Value>, u32),
 }
 
+impl Types {
+    /// 予約された型の名前（パーサが別名を正式名に直した後の String / Integer / Boolean / Float）
+    pub fn reserved(&self, name: &str) -> Option<Rc<TypeInfo>> {
+        match name {
+            "String" => Some(self.string.clone()),
+            "Integer" => Some(self.integer.clone()),
+            "Boolean" => Some(self.boolean.clone()),
+            "Float" => Some(self.float.clone()),
+            _ => None,
+        }
+    }
+}
+
 pub struct Types {
     pub any: Rc<TypeInfo>,
     pub number: Rc<TypeInfo>,
@@ -202,6 +215,10 @@ impl Interp {
     }
 
     fn resolve_type(&self, name: &str, env: &Env, line: u32) -> R<Rc<TypeInfo>> {
+        // 予約された型の名前は、同名の変数があっても組み込みの型として読む
+        if let Some(t) = self.types.reserved(name) {
+            return Ok(t);
+        }
         match env.lookup(name) {
             Some(Value::Type(t)) => Ok(t),
             Some(_) => Err(Diagnostic::runtime(format!("`{}` は型ではありません", name), line)),

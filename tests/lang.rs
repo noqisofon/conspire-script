@@ -481,3 +481,37 @@ fn lowercase_type_aliases() {
     // 小文字の別名はこの4つだけ
     assert!(runtime_error("let n: number = 1;").contains("number"));
 }
+
+#[test]
+fn builtin_type_names_are_reserved_for_types() {
+    // 正式名も小文字の別名も、レコード名（corpse の class も）には使えない
+    for name in ["String", "Integer", "Boolean", "Float", "string", "integer", "boolean", "float"] {
+        fails_with(&format!("record {name} {{ a: Integer }}"), Code::Syntax);
+        fails_with(&format!("import corpse;\nclass {name} {{ a: Integer; }}"), Code::Syntax);
+    }
+    // ほかの組み込みの型は今まで通り
+    assert_eq!(run("record Piyo { a: Integer } console.log(Piyo { a: 1 }.a);"), "1\n");
+}
+
+#[test]
+fn variables_may_share_a_reserved_type_name() {
+    // 変数名には使える。値の位置では変数、型の位置では組み込みの型として読む
+    let src = "
+        let String = 1;
+        let string = 2;
+        let x: String = 'a';
+        let y: string | void = 'b';
+        function f(s: String) { s }
+        method g(s: string) { 'G' }
+        console.log(String, string, x, y, f('c'), g('d'), 'e' is String, 'e' is string);
+    ";
+    assert_eq!(run(src), "1 2 a b c G true true\n");
+    // 内側のスコープで同名の変数を作っても、注釈は組み込みの型のまま
+    let src = "
+        function h() { let Integer = 'not a type'; let n: Integer = 3; n }
+        console.log(h());
+    ";
+    assert_eq!(run(src), "3\n");
+    let e = runtime_error("let Boolean = 1; function k() { let b: Boolean = 'x'; b } k();");
+    assert!(e.contains("Boolean"), "{e}");
+}

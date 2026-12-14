@@ -438,6 +438,9 @@ impl<'a> Checker<'a> {
     // -------------------------------------------------------------- 型の名前
 
     fn named(&self, name: &str) -> Option<Rc<TypeInfo>> {
+        if let Some(t) = self.it.types.reserved(name) {
+            return Some(t);
+        }
         match self.records.get(name) {
             Some(Some((t, _))) => return Some(t.clone()),
             Some(None) => return None,

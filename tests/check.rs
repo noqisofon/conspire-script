@@ -445,3 +445,13 @@ fn lowercase_alias_is_reported_by_its_proper_name() {
     let msg = rejects("let x: integer | boolean = 'a';", Code::TypeMismatch);
     assert!(msg.contains("Integer") && msg.contains("Boolean"), "{msg}");
 }
+
+#[test]
+fn shadowing_variable_does_not_change_reserved_type_annotation() {
+    // 同名の変数があっても、静的検査は注釈を組み込みの型として読む
+    let msg = rejects("let String = 1;\nlet x: String = 2;", Code::TypeMismatch);
+    assert!(msg.contains("should be String, but it is Integer"), "{msg}");
+    let msg = rejects("let float = 'f';\nfunction f() { let y: float = 'a'; y }", Code::TypeMismatch);
+    assert!(msg.contains("should be Float, but it is String"), "{msg}");
+    assert_eq!(run("let String = 1; let x: String = 'a'; console.log(x, String);"), "a 1\n");
+}

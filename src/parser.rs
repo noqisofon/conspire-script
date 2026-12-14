@@ -106,6 +106,15 @@ pub fn canonical_type_name(name: String) -> String {
     }
 }
 
+/// 型の定義に使えない名前：別名のある組み込みの型の正式名と、その小文字の別名。
+/// 変数名には使える（型の位置では常に組み込みの型として読む）。
+pub fn is_reserved_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "String" | "Integer" | "Boolean" | "Float" | "string" | "integer" | "boolean" | "float"
+    )
+}
+
 fn capitalized(s: &str) -> bool {
     s.chars().next().map_or(false, |c| c.is_uppercase())
 }
@@ -421,6 +430,14 @@ impl Parser {
             }
             Tok::Record => {
                 self.advance();
+                if let Tok::Ident(n) = self.peek() {
+                    if is_reserved_type_name(n) {
+                        return self.err(&format!(
+                            "`{}` は組み込みの型の名前なので、レコード名には使えません（正式名 String / Integer / Boolean / Float と小文字の別名 string / integer / boolean / float は予約されています）",
+                            n
+                        ));
+                    }
+                }
                 let name = self.ident("レコード名")?;
                 let parent = if self.eat(&Tok::Colon) {
                     Some(self.ident("親のレコード名")?)
