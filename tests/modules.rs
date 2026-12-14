@@ -506,3 +506,129 @@ fn exported_classes_and_unchecked_definitions() {
     );
     assert_eq!(run(&dir, "main.csp"), "ぴよ：ぴよ！ 1 2\n");
 }
+
+// ---------------------------------------------------------------- PR 9 の追加の指示
+
+#[test]
+fn accessors_with_the_same_field_name_are_merged() {
+    // record のアクセサは例外：別々のモジュールの同じフィールド名は自動でまとめる
+    let dir = files(
+        "accessors",
+        &[
+            ("bird.csp", "export record Bird { name: string, wings: Integer }"),
+            ("dog.csp", "export record Dog { name: string | void }"),
+            (
+                "main.csp",
+                "import 'bird';
+                 import 'dog';
+                 let b = Bird { name: 'ぴよ', wings: 2 };
+                 let d = Dog { name: 'ぽち' };
+                 console.log(b.name, d.name, name(b), b.name.length);",
+            ),
+            // まとめた後もフィールドの型は効く（Dog の name は void かもしれない）
+            (
+                "check.csp",
+                "import 'bird';\nimport 'dog';\nDog { name: 'ぽち' }.name.length;",
+            ),
+            // 自分のレコードの name も同じ総称関数に入る
+            (
+                "own.csp",
+                "import 'bird';\nimport 'dog';\nrecord Cat { name: string }\nconsole.log(Cat { name: 'たま' }.name, Bird { name: 'ぴよ', wings: 2 }.name);",
+            ),
+            // アクセサでない総称関数とはまとめない
+            (
+                "named.csp",
+                "export generic name(x);\nmethod name(x: Integer) { 'いち' }",
+            ),
+            ("clash.csp", "import 'bird';\nimport 'named';"),
+        ],
+    );
+    assert_eq!(run(&dir, "main.csp"), "ぴよ ぽち ぴよ 2\n");
+    fails(&dir, "check.csp", Code::MaybeVoid);
+    assert_eq!(run(&dir, "own.csp"), "たま ぴよ\n");
+    fails(&dir, "clash.csp", Code::Module);
+}
+
+#[test]
+fn dependencies_cannot_replace_conspire_base_methods() {
+    let dir = files(
+        "base-replace",
+        &[
+            ("dep.csp", "method length(s: String) { 0 }\nexport let x = 1;"),
+            ("main.csp", "import 'dep';\nconsole.log(x);"),
+            // 実行するファイルは今まで通り置き換えられる
+            ("own.csp", "method length(s: String) { 0 }\nconsole.log('ぴよ'.length);"),
+            // 新しい型へのメソッドは足せる
+            (
+                "add.csp",
+                "export record Box { items: Integer }\nmethod length(b: Box) { b.items }",
+            ),
+            (
+                "add-main.csp",
+                "import 'add';\nconsole.log(Box { items: 3 }.length, 'ab'.length);",
+            ),
+        ],
+    );
+    let d = fails(&dir, "main.csp", Code::Runtime);
+    assert!(msg(&d).contains("conspire.base"), "{}", msg(&d));
+    assert!(d.file.as_deref().unwrap().ends_with("dep.csp"), "{:?}", d.file);
+    assert_eq!(run(&dir, "own.csp"), "0\n");
+    assert_eq!(run(&dir, "add-main.csp"), "3 2\n");
+}
+
+/// 静的検査を外して実行する（実行時のエラーの場所を見る）
+fn runtime_error_unchecked(dir: &Path, main: &str) -> Diagnostic {
+    let path = dir.join(main);
+    let src = std::fs::read_to_string(&path).unwrap();
+    let mut it = Interp::new(path.to_str().unwrap());
+    it.static_check = false;
+    it.captured = Some(String::new());
+    match conspire::run_source(&mut it, &src) {
+        Ok(()) => panic!("エラーを期待しました"),
+        Err(d) => d,
+    }
+}
+
+#[test]
+fn tail_call_errors_point_at_the_calling_file() {
+    let dir = files(
+        "tail",
+        &[
+            (
+                "lib.csp",
+                "export function arity(x) {\n  two(x)\n}
+function two(a, b) { a }
+export function dispatch(x) {\n  size(x)\n}
+generic size(x);
+export function native(s) {\n  s.slice(5)\n}",
+            ),
+            ("a.csp", "import 'lib';\nconsole.log(arity(1));"),
+            ("b.csp", "import 'lib';\nconsole.log(dispatch(1));"),
+            ("c.csp", "import 'lib';\nconsole.log(native('ab'));"),
+        ],
+    );
+    for (main, line) in [("a.csp", 2), ("b.csp", 6), ("c.csp", 10)] {
+        let d = runtime_error_unchecked(&dir, main);
+        assert!(
+            d.file.as_deref().is_some_and(|f| f.ends_with("lib.csp")),
+            "{}: {:?} {}",
+            main,
+            d.file,
+            msg(&d)
+        );
+        assert_eq!(d.line, line, "{}: {}", main, msg(&d));
+    }
+}
+
+#[test]
+fn unchecked_import_is_a_syntax_error() {
+    let dir = files(
+        "unchecked-import",
+        &[
+            ("lib.csp", "export let x = 1;"),
+            ("main.csp", "@unchecked('試験') import 'lib';\nconsole.log(x);"),
+        ],
+    );
+    let d = fails(&dir, "main.csp", Code::Syntax);
+    assert!(msg(&d).contains("@unchecked"), "{}", msg(&d));
+}

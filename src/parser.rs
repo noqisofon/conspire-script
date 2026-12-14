@@ -305,6 +305,12 @@ impl Parser {
         match self.decorators()? {
             None => self.statement_body(),
             Some(reason) => match self.statement_body()? {
+                // import は検査を外すものではない（読み込みは一番外側の import だけを見る）
+                StmtOrTail::Stmt(Stmt::Import { .. }) => Err(Diagnostic::syntax(
+                    "`import` に `@unchecked` は付けられません（読み込んだ先を検査したくないときは `--unchecked`）",
+                    at.line,
+                    at.col,
+                )),
                 StmtOrTail::Stmt(s) => Ok(StmtOrTail::Stmt(Stmt::Unchecked {
                     reason,
                     stmt: Box::new(s),

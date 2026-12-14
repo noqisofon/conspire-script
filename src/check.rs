@@ -752,7 +752,12 @@ impl<'a> Checker<'a> {
                 }
                 match self.records.get(name) {
                     Some(Some((t, _))) => Ty::one(Atom::Inst(t.clone())),
-                    _ => Ty::Any,
+                    Some(None) => Ty::Any,
+                    // import したレコード（と REPL で前に定義したレコード）は実行時の型
+                    None => match self.named(name) {
+                        Some(t) if t.fields.is_some() => Ty::one(Atom::Inst(t)),
+                        _ => Ty::Any,
+                    },
                 }
             }
             ExprKind::Unary { op, expr } => {

@@ -45,6 +45,8 @@ pub struct Interp {
     pub globals: Env,
     /// 今実行しているモジュールの名前（ファイルのパス）
     pub module: Rc<str>,
+    /// 実行するファイル（REPL なら "repl"）の名前。conspire.base のメソッドを置き換えてよいのはここだけ
+    pub main_module: Rc<str>,
     /// 実行するファイル（と REPL）が明示的に import した名前の環境。`globals` の親で、prelude の子
     pub imports: Env,
     /// 読み込んだモジュール（正規化したパス → モジュール）
@@ -138,6 +140,7 @@ impl Interp {
             loading: vec![],
             main_origins: Default::default(),
             module: module.into(),
+            main_module: module.into(),
             captured: None,
             macros: crate::macros::MacroTable::new(),
             static_check: true,
@@ -370,7 +373,8 @@ impl Interp {
         let env = self.bind_params(&c, args, line, next)?;
         match self.eval_t(&c.body, &env).map_err(|d| d.in_file(&c.module))? {
             Flow::Value(v) => Ok(v),
-            Flow::Tail(f, a, l) => self.apply(f, a, l),
+            // 本体の末尾で書いた呼び出しなので、そのエラーはこの関数のファイルのもの
+            Flow::Tail(f, a, l) => self.apply(f, a, l).map_err(|d| d.in_file(&c.module)),
         }
     }
 
@@ -457,14 +461,26 @@ impl Interp {
     /// 呼び出し。末尾呼び出しはここで回る。
     pub fn apply(&mut self, mut f: Value, mut args: Vec<Value>, mut line: u32) -> R<Value> {
         let mut next: Option<Gc<NextMethod>> = None;
+        // 末尾呼び出しで回っているときの、呼び出しを書いた関数のファイル。
+        // 引数の検査・ディスパッチ・組み込み関数のエラーは、呼び出しを書いた所のもの
+        let mut tail_from: Option<Rc<str>> = None;
+        macro_rules! at_caller {
+            ($e:expr) => {
+                $e.map_err(|d| match &tail_from {
+                    Some(m) => d.in_file(m),
+                    None => d,
+                })
+            };
+        }
         loop {
             match f {
                 Value::Closure(c) => {
-                    let env = self.bind_params(&c, args, line, next.take())?;
+                    let env = at_caller!(self.bind_params(&c, args, line, next.take()))?;
                     // 本体の中のエラーは、関数を定義したファイルのもの
                     match self.eval_t(&c.body, &env).map_err(|d| d.in_file(&c.module))? {
                         Flow::Value(v) => return Ok(v),
                         Flow::Tail(nf, na, nl) => {
+                            tail_from = Some(c.module.clone());
                             f = nf;
                             args = na;
                             line = nl;
@@ -472,7 +488,7 @@ impl Interp {
                     }
                 }
                 Value::Generic(g) => {
-                    let plan = self.dispatch(&g, &args, line)?;
+                    let plan = at_caller!(self.dispatch(&g, &args, line))?;
                     if plan.arounds.is_empty() && plan.befores.is_empty() && plan.afters.is_empty() {
                         let first = plan.primaries[0].clone();
                         match first.imp {
@@ -489,7 +505,7 @@ impl Interp {
                                 }
                                 f = Value::Closure(c);
                             }
-                            _ => return self.invoke(&first, args, None, line),
+                            _ => return at_caller!(self.invoke(&first, args, None, line)),
                         }
                     } else {
                         let ctx = NextMethod {
@@ -500,28 +516,28 @@ impl Interp {
                             primaries: plan.primaries,
                             afters: plan.afters,
                         };
-                        return self.run_next(&ctx, args, line);
+                        return at_caller!(self.run_next(&ctx, args, line));
                     }
                 }
-                Value::Native(_, n) => return n(self, &args, line),
+                Value::Native(_, n) => return at_caller!(n(self, &args, line)),
                 Value::Next(ctx) => {
                     let args = if args.is_empty() { ctx.args.clone() } else { args };
-                    return self.run_next(&ctx, args, line);
+                    return at_caller!(self.run_next(&ctx, args, line));
                 }
                 Value::Type(t) => {
-                    return Err(Diagnostic::runtime(
+                    return at_caller!(Err(Diagnostic::runtime(
                         format!(
                             "型は呼び出せません。`{}.new(...)` か `{} {{ ... }}` を使ってください",
                             t.name, t.name
                         ),
                         line,
-                    ));
+                    )));
                 }
                 other => {
-                    return Err(Diagnostic::runtime(
+                    return at_caller!(Err(Diagnostic::runtime(
                         format!("{} は呼び出せません", self.type_of(&other).name),
                         line,
-                    ));
+                    )));
                 }
             }
         }
@@ -726,18 +742,25 @@ impl Interp {
                         && m.specs.iter().zip(&specs).all(|(a, b)| same_spec(a, b))
                 };
                 // 別のモジュールが定義した同じ条件のメソッドは置き換えない（黙って横取りしない）。
-                // 組み込み（conspire.base）のメソッドは、今まで通り置き換えられる
-                if let Some(m) = ms
-                    .iter()
-                    .find(|m| same(m) && *m.module != *self.module && &*m.module != crate::module::BASE)
-                {
+                // conspire.base の組み込みのメソッドを置き換えられるのは、実行するファイル（と REPL）だけ。
+                // import されるモジュールが置き換えると、import した側の知らないうちに組み込みの意味が変わるため
+                if let Some(m) = ms.iter().find(|m| {
+                    same(m)
+                        && *m.module != *self.module
+                        && (&*m.module != crate::module::BASE || *self.module != *self.main_module)
+                }) {
                     let specs: Vec<String> = specs.iter().map(spec_name).collect();
+                    let what = if &*m.module == crate::module::BASE {
+                        format!("{} の組み込み。置き換えられるのは実行するファイルだけです", m.module)
+                    } else {
+                        m.module.to_string()
+                    };
                     return Err(Diagnostic::runtime(
                         format!(
                             "`{}({})` のメソッドは別のモジュール（{}）で定義されています",
                             name,
                             specs.join(", "),
-                            m.module
+                            what
                         ),
                         *line,
                     ));

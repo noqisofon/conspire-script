@@ -12,7 +12,8 @@
 //!   明示的に import した名前の方が優先される（環境が 自分 → 明示的な import → conspire.base の順に並ぶ）
 //! - 別々のモジュールから同じ名前が来たらエラー。同じ総称関数（あるモジュールの総称関数を
 //!   import して型違いのメソッドを足し、公開し直したもの）は同じものなのでよい。
-//!   別々に宣言された同じ名前の総称関数は、メソッドの型が違ってもエラー
+//!   別々に宣言された同じ名前の総称関数は、メソッドの型が違ってもエラー。
+//!   ただしレコードのアクセサだけの総称関数（別々のレコードの同じフィールド名）は、import 先でまとめる
 //! - 同じファイルの読み込み・実行は一回だけ。循環する import はエラー
 //! - import は実行の前にまとめて読み込む（ファイルの途中に書いても先頭に書いたのと同じ）。
 //!   依存先を読み込み・検査・実行してから、自分を検査・実行する
@@ -365,6 +366,12 @@ fn process_imports(
     Ok(())
 }
 
+/// レコードのアクセサだけでできた総称関数か
+fn accessors_only(g: &Gc<Generic>) -> bool {
+    let ms = g.methods.borrow();
+    !ms.is_empty() && ms.iter().all(|m| matches!(m.imp, Imp::Accessor(_)))
+}
+
 /// 同じものか（同じモジュールを二度 import した、など）
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
@@ -398,6 +405,25 @@ fn bind(
     if let Some(old) = existing {
         let other = origins.get(&(ns, name.to_string())).cloned().unwrap_or_default();
         if same_value(&old, &v) {
+            return Ok(());
+        }
+        // レコードのアクセサだけの総称関数は例外：別々のモジュールの同じフィールド名（`Bird` と `Dog` の `name`）は
+        // 一つにまとめる（2026-12-14 利用者の決定）。まとめた総称関数はこの import 先にだけ置き、元のモジュールは変えない
+        if let (Value::Generic(a), Value::Generic(b)) = (&old, &v)
+            && accessors_only(a)
+            && accessors_only(b)
+        {
+            let g = Generic::new(name, false, a.line, a.module.clone());
+            {
+                let mut ms = g.methods.borrow_mut();
+                for m in a.methods.borrow().iter().chain(b.methods.borrow().iter()) {
+                    if !ms.iter().any(|o| crate::interp::same_method(o, m)) {
+                        ms.push(m.clone());
+                    }
+                }
+            }
+            imports.define_func(name, Value::Generic(g));
+            origins.insert((ns, name.to_string()), format!("{} と {}", other, from));
             return Ok(());
         }
         return Err(Diagnostic::module(
