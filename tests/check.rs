@@ -556,7 +556,10 @@ fn record_literals_need_exactly_the_declared_fields() {
     // 親のフィールドも要る
     rejects("record A { a }\nrecord B : A { b }\nB { b: 1 };", Code::MissingField);
     // フィールドの型
-    let msg = rejects("record P { size: Integer }\nP { size: 'big' };", Code::TypeMismatch);
+    let msg = rejects(
+        "record P { size: Integer }\nP { size: 'big' };",
+        Code::FieldTypeMismatch,
+    );
     assert!(msg.contains("`P.size` should be Integer, but it is String"), "{}", msg);
     rejects(
         &format!("{}record P {{ name: string }}\nP {{ name: hoge }};", MAYBE),
@@ -588,7 +591,14 @@ fn imported_records_are_checked_too() {
     let e = conspire::run_capture_in(main, "import 'bone';\nBone { size: 1 };").unwrap_err();
     assert_eq!(e.code, Code::MissingField);
     let e = conspire::run_capture_in(main, "import 'bone';\nBone { name: 1 };").unwrap_err();
-    assert_eq!(e.code, Code::TypeMismatch);
+    assert_eq!(e.code, Code::FieldTypeMismatch);
+    // 別の関数の中の同じ名前のレコードは、ここから見えない（import したほうを使う）
+    let ok = conspire::run_capture_in(
+        main,
+        "import 'bone';\nfunction f() { record Bone { id: Integer }; Bone { id: 1 } }\nconsole.log(Bone { name: 'a' }, f());",
+    )
+    .unwrap();
+    assert_eq!(ok, "Bone { name: 'a', size: void } Bone { id: 1 }\n");
     // 省略できるフィールドを読むときは void の確認が要る
     let e = conspire::run_capture_in(main, "import 'bone';\nlet b = Bone { name: 'a' };\nb.size + 1;").unwrap_err();
     assert_eq!(e.code, Code::MaybeVoid);
@@ -617,7 +627,7 @@ fn optional_fields_default_to_void() {
         run("record B { ?w: Integer }\nconsole.log(B { w: void });"),
         "B { w: void }\n"
     );
-    rejects("record B { ?w: Integer }\nB { w: 'x' };", Code::TypeMismatch);
+    rejects("record B { ?w: Integer }\nB { w: 'x' };", Code::FieldTypeMismatch);
     // 親の省略できるフィールドは子でも省略できる
     assert_eq!(
         run("record A { ?a }\nrecord B : A { b }\nconsole.log(B { b: 1 });"),
@@ -669,4 +679,22 @@ fn shadowing_variable_does_not_change_reserved_type_annotation() {
 fn removed_number_alias_suggests_number() {
     let msg = rejects("let n: number = 1;", Code::Undefined);
     assert!(msg.contains("`number` is not defined. Did you mean `Number`?"), "{msg}");
+}
+
+#[test]
+fn short_names_get_no_guess() {
+    let msg = rejects("record P : Q { a }", Code::Undefined);
+    assert!(!msg.contains("Did you mean"), "{msg}");
+    let msg = rejects("let x = 1; if x is Integer n { 1 }; n;", Code::Undefined);
+    assert!(!msg.contains("Did you mean"), "{msg}");
+}
+
+#[test]
+fn constable_explains_optional_and_field_types() {
+    let e = run_capture("record Bird { name: String, ?wings: Integer }\nBird { wings: 1 };").unwrap_err();
+    let s = e.render_constable("test.csp", "");
+    assert!(s.contains("`?` 付きは省略すると void"), "{s}");
+    let e = run_capture("record Bone { size: Integer }\nBone { size: 'big' };").unwrap_err();
+    let s = e.render_constable("test.csp", "");
+    assert!(s.contains("実行時には確かめていません"), "{s}");
 }

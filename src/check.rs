@@ -747,6 +747,11 @@ impl<'a> Checker<'a> {
     /// 値の型 vt が宣言 d に収まるか。収まらない候補があれば、値の位置で報告する。
     /// subject は宣言された名前（変数名や引数名）
     fn check_fits(&mut self, vt: &Ty, d: &Ty, value: &Expr, subject: &str) {
+        self.check_fits_as(vt, d, value, subject, Code::TypeMismatch);
+    }
+
+    /// `check_fits` の、型が合わないときの番号を選べる版（レコードのフィールドは C0022）
+    fn check_fits_as(&mut self, vt: &Ty, d: &Ty, value: &Expr, subject: &str, code: Code) {
         let Ty::Union(atoms) = vt else { return };
         if matches!(d, Ty::Any) {
             return;
@@ -761,7 +766,7 @@ impl<'a> Checker<'a> {
             self.report(diag);
         } else {
             let found = ty_name(&Ty::Union(bad.into_iter().cloned().collect()));
-            let diag = Diagnostic::new(Code::TypeMismatch, value.line, value.col, len)
+            let diag = Diagnostic::new(code, value.line, value.col, len)
                 .arg(subject)
                 .arg(&ty_name(d))
                 .arg(&found);
@@ -1300,7 +1305,11 @@ impl<'a> Checker<'a> {
     /// `T { f: v, ... }`：フィールドの過不足と、値の型を見る。型が分からないレコードは黙る
     fn record_lit(&mut self, name: &str, fields: &[(String, Expr)], tys: &[Ty], e: &Expr) -> Ty {
         let optional = self.optional_fields(name);
+        // レコードはプログラム全体から名前で集めてあるので、ここから見えない所（別の関数の中など）の
+        // 定義かもしれない。外側に同じ名前の型（import したレコードなど）があるかもしれないので黙る
+        let lexical = self.frames.iter().any(|f| f.declared.contains(name));
         let (ty, defs): RecordTy = match self.records.get(name) {
+            Some(Some(_)) if !lexical => return Ty::Any,
             Some(Some(r)) => r.clone(),
             // 同じ名前のレコードが二つあるなど
             Some(None) => return Ty::Any,
@@ -1352,7 +1361,7 @@ impl<'a> Checker<'a> {
         for ((f, v), t) in fields.iter().zip(tys) {
             if let Some((_, ft)) = defs.iter().find(|(n, _)| n == f) {
                 let ft = ft.clone();
-                self.check_fits(t, &ft, v, &format!("{}.{}", name, f));
+                self.check_fits_as(t, &ft, v, &format!("{}.{}", name, f), Code::FieldTypeMismatch);
             }
         }
         Ty::one(Atom::Inst(ty))
@@ -1574,6 +1583,10 @@ impl<'a> Checker<'a> {
 /// 短い名前は一文字違いまで、それより長い名前は二文字違いまで
 fn suggest(name: &str, mut cands: Vec<String>) -> Option<String> {
     let a: Vec<char> = name.chars().collect();
+    // 2 文字以下の名前は、どの短い名前とも近くなるので当てずっぽうになる
+    if a.len() <= 2 {
+        return None;
+    }
     let limit = if a.len() <= 4 { 1 } else { 2 };
     cands.sort();
     cands.dedup();

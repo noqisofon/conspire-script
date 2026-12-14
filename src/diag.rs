@@ -29,6 +29,7 @@ pub enum Code {
     Undefined,
     UnknownField,
     MissingField,
+    FieldTypeMismatch,
 }
 
 impl Code {
@@ -56,6 +57,7 @@ impl Code {
             Code::Undefined => "C0019",
             Code::UnknownField => "C0020",
             Code::MissingField => "C0021",
+            Code::FieldTypeMismatch => "C0022",
             Code::Runtime => "C1000",
         }
     }
@@ -83,6 +85,7 @@ impl Code {
             Code::Undefined,
             Code::UnknownField,
             Code::MissingField,
+            Code::FieldTypeMismatch,
         ]
     }
 
@@ -113,6 +116,7 @@ impl Code {
             Code::Undefined => "`{}` is not defined.",
             Code::UnknownField => "`{}` has no field `{}`.",
             Code::MissingField => "`{}` is missing field(s) {}.",
+            Code::FieldTypeMismatch => "`{}` should be {}, but it is {}.",
             Code::Syntax | Code::Runtime | Code::Module => "{}",
         }
     }
@@ -171,8 +175,11 @@ impl Code {
             Code::UnknownField => {
                 "`{}` にフィールド `{}` はありません。\nレコードリテラル `T { ... }` には、`record T` で宣言したフィールド（親のフィールドを含む）だけを書けます。"
             }
+            Code::FieldTypeMismatch => {
+                "フィールド `{}` は {} と宣言されていますが、ここでは {} です。\nレコードのフィールドの型注釈は、今は実行時には確かめていません。このまま進むと、注釈と違う値がレコードに入ります。"
+            }
             Code::MissingField => {
-                "`{}` を作るにはフィールド {} も必要です。\nレコードリテラル `T { ... }` では、すべてのフィールドに値を書きます（省略できる既定値はありません）。"
+                "`{}` を作るにはフィールド {} も必要です。\nレコードリテラル `T { ... }` では、`?` の付いていないフィールドにはすべて値を書きます（`?` 付きは省略すると void）。"
             }
             Code::Module => {
                 "{}\n1 ファイルが 1 モジュールです。公開する名前には `export` を付け、使う側は `import 'honi';` で読み込みます。\n別々のモジュールから同じ名前が来るとエラーになります。`import 'honi' { find };` のように名前を絞ってください。\n総称関数にメソッドを足したいときは、その総称関数を import してから `method` を書きます（別々に宣言した同じ名前の総称関数はまとめません）。\n同じファイルは一度だけ読み込まれ、循環する import はエラーです。"
