@@ -438,6 +438,224 @@ fn unknown_decorators_are_rejected() {
     assert_eq!(run("@alibi(\"軽い\") let x = 1; console.log(x);"), "1\n");
 }
 
+// ---------------------------------------------------------------- 未定義の名前
+
+#[test]
+fn undefined_names_are_rejected_with_a_suggestion() {
+    let msg = rejects("let count = 1;\nconsole.log(cuont + 1);", Code::Undefined);
+    assert!(msg.contains("`cuont` is not defined. Did you mean `count`?"), "{}", msg);
+    assert!(msg.contains("test.csp:2:13"), "{}", msg);
+    // 関数の呼び出し
+    let msg = rejects("function double(x) { x * 2 }\ndoubel(3);", Code::Undefined);
+    assert!(msg.contains("Did you mean `double`?"), "{}", msg);
+    // `x.f` は関数だけを見る（変数に入れた関数は `.` で呼べない）
+    rejects("'abc'.lenght;", Code::Undefined);
+    rejects("let f = (x) => x; 1.f;", Code::Undefined);
+    // 代入先
+    rejects("let! n = 0; m = 1;", Code::Undefined);
+    // 型の名前（注釈・is・親のレコード・フィールドの型）
+    let msg = rejects("let s: Strng = 'a';", Code::Undefined);
+    assert!(
+        msg.contains("Did you mean `string`?") || msg.contains("Did you mean `String`?"),
+        "{}",
+        msg
+    );
+    rejects("let x = 1; if x is Intger { 1 };", Code::Undefined);
+    rejects("record P : Q { a }", Code::Undefined);
+    rejects("record P { a: Intger }", Code::Undefined);
+    rejects("function f(x: Intger) { x }", Code::Undefined);
+    // 候補が遠ければ「もしかして」は出さない
+    let msg = rejects("zzzzzz;", Code::Undefined);
+    assert!(!msg.contains("Did you mean"), "{}", msg);
+}
+
+#[test]
+fn names_are_scoped_like_the_runtime() {
+    // 別の関数の中の let は見えない
+    rejects(
+        "function f() { let secret = 1; secret }\nfunction g() { secret }",
+        Code::Undefined,
+    );
+    // ブロックの中の let はブロックの外から見えない
+    rejects(
+        "let a = { let inner = 1; inner };\nconsole.log(inner);",
+        Code::Undefined,
+    );
+    // `is` で束縛した名前は if の then だけ
+    rejects("let x = 1; if x is Integer n { n } else { n };", Code::Undefined);
+    rejects("let x = 1; let b = x is Integer n; n;", Code::Undefined);
+}
+
+#[test]
+fn names_that_resolve_at_runtime_are_accepted() {
+    // 後から let する名前を、中の関数から使う（呼ぶ時には定義されている）
+    assert_eq!(
+        run("function f() { later + 1 }\nlet later = 1;\nconsole.log(f());"),
+        "2\n"
+    );
+    // ラムダの再帰
+    assert_eq!(
+        run("let fact = (n) => if n < 2 { 1 } else { n * fact(n - 1) };\nconsole.log(fact(5));"),
+        "120\n"
+    );
+    // 後で定義する function・レコード・アクセサ
+    assert_eq!(
+        run("function f() { g(P { a: 1 }).a }\nfunction g(p) { p }\nrecord P { a }\nconsole.log(f());"),
+        "1\n"
+    );
+    // `&&` の右辺では左辺の `is` で束縛した名前が見える
+    assert_eq!(
+        run("let x = 'ab'; if x is string s && s.length > 1 { console.log(s) };"),
+        "ab\n"
+    );
+    // method の callNextMethod、for の変数、パターンのフィールド
+    assert_eq!(
+        run("record P { a }
+             method show(p: P) { p.a }
+             method show:around(p: P) { callNextMethod() + 1 }
+             for i in [P { a: 1 }] { if i is P { a: v } { console.log(v, show(i)) } };"),
+        "1 2\n"
+    );
+    // prelude と conspire.base の名前、console
+    assert_eq!(run("console.log('a'.toUpperCase(), Integer.WHAT);"), "A Type\n");
+}
+
+#[test]
+fn undefined_names_can_be_left_to_the_runtime() {
+    assert!(
+        runtime_error("@unchecked(\"実行時に確かめる\") console.log(nowhere);")
+            .contains("`nowhere` は定義されていません")
+    );
+    assert!(run_capture_with("console.log(nowhere);", false).is_err());
+}
+
+#[test]
+fn repl_sees_names_from_earlier_inputs() {
+    let mut it = Interp::new("test.csp");
+    eval_repl(&mut it, "let total = 1;").unwrap();
+    eval_repl(&mut it, "function bump(x) { x + 1 }").unwrap();
+    assert!(eval_repl(&mut it, "bump(total)").is_ok());
+    let e = eval_repl(&mut it, "bump(totl)").err().expect("止まるはず");
+    assert_eq!(e.code, Code::Undefined);
+}
+
+// ---------------------------------------------------------------- レコードリテラル
+
+#[test]
+fn record_literals_need_exactly_the_declared_fields() {
+    let msg = rejects(
+        "record P { name: string, size: Integer }\nP { name: 'a', szie: 1 };",
+        Code::UnknownField,
+    );
+    assert!(msg.contains("`P` has no field `szie`. Did you mean `size`?"), "{}", msg);
+    let msg = rejects(
+        "record P { name: string, size: Integer }\nP { name: 'a' };",
+        Code::MissingField,
+    );
+    assert!(msg.contains("`P` is missing field(s) `size`"), "{}", msg);
+    // 親のフィールドも要る
+    rejects("record A { a }\nrecord B : A { b }\nB { b: 1 };", Code::MissingField);
+    // フィールドの型
+    let msg = rejects(
+        "record P { size: Integer }\nP { size: 'big' };",
+        Code::FieldTypeMismatch,
+    );
+    assert!(msg.contains("`P.size` should be Integer, but it is String"), "{}", msg);
+    rejects(
+        &format!("{}record P {{ name: string }}\nP {{ name: hoge }};", MAYBE),
+        Code::MaybeVoid,
+    );
+    // 型の分からない値は黙って通す
+    assert_eq!(
+        run("record P { size: Integer }\nfunction mk(x) { P { size: x } }\nconsole.log(mk(1).size);"),
+        "1\n"
+    );
+    // 知らないレコード
+    rejects("Pint { x: 1 };", Code::Undefined);
+}
+
+#[test]
+fn imported_records_are_checked_too() {
+    let dir = std::env::temp_dir().join(format!("conspire-check-{}-imported", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("bone.csp"),
+        "export record Bone { name: string, ?size: Integer }",
+    )
+    .unwrap();
+    let main = dir.join("main.csp");
+    let main = main.to_str().unwrap();
+    let ok = conspire::run_capture_in(main, "import 'bone';\nconsole.log(Bone { name: 'a' });").unwrap();
+    assert_eq!(ok, "Bone { name: 'a', size: void }\n");
+    let e = conspire::run_capture_in(main, "import 'bone';\nBone { size: 1 };").unwrap_err();
+    assert_eq!(e.code, Code::MissingField);
+    let e = conspire::run_capture_in(main, "import 'bone';\nBone { name: 1 };").unwrap_err();
+    assert_eq!(e.code, Code::FieldTypeMismatch);
+    // 別の関数の中の同じ名前のレコードは、ここから見えない（import したほうを使う）
+    let ok = conspire::run_capture_in(
+        main,
+        "import 'bone';\nfunction f() { record Bone { id: Integer }; Bone { id: 1 } }\nconsole.log(Bone { name: 'a' }, f());",
+    )
+    .unwrap();
+    assert_eq!(ok, "Bone { name: 'a', size: void } Bone { id: 1 }\n");
+    // 外側に同じ名前が無ければ、関数の中にしかないレコードは外から使えない
+    rejects(
+        "function f() { record Zed { id: Integer }; Zed { id: 1 } }\nZed { nope: 1 };",
+        Code::Undefined,
+    );
+    // 省略できるフィールドを読むときは void の確認が要る
+    let e = conspire::run_capture_in(main, "import 'bone';\nlet b = Bone { name: 'a' };\nb.size + 1;").unwrap_err();
+    assert_eq!(e.code, Code::MaybeVoid);
+}
+
+// ---------------------------------------------------------------- 省略できるフィールド
+
+#[test]
+fn optional_fields_default_to_void() {
+    let src = "record Bird { name: string, ?wings: Integer }
+               let a = Bird { name: 'ぴよ' };
+               let b = Bird { name: 'はと', wings: 2 };
+               console.log(a, b, Bird.new('から'));
+               for x in [a, b] { if x.wings is Integer w { console.log(w + 1) } else { console.log('なし') } };";
+    assert_eq!(
+        run(src),
+        "Bird { name: 'ぴよ', wings: void } Bird { name: 'はと', wings: 2 } Bird { name: 'から', wings: void }\nなし\n3\n"
+    );
+    // 型は `Integer | void`：確かめずに使うと止める
+    rejects(
+        "record Bird { name: string, ?wings: Integer }\nlet b = Bird { name: 'x' };\nb.wings + 1;",
+        Code::MaybeVoid,
+    );
+    // void を明示してもよい。型が合わなければ止める
+    assert_eq!(
+        run("record B { ?w: Integer }\nconsole.log(B { w: void });"),
+        "B { w: void }\n"
+    );
+    rejects("record B { ?w: Integer }\nB { w: 'x' };", Code::FieldTypeMismatch);
+    // 親の省略できるフィールドは子でも省略できる
+    assert_eq!(
+        run("record A { ?a }\nrecord B : A { b }\nconsole.log(B { b: 1 });"),
+        "B { a: void, b: 1 }\n"
+    );
+    // `?` の付かないフィールドは、実行時（--unchecked）でも省略できない
+    assert!(run_capture_with("record B { a, ?b }\nB { b: 1 };", false).is_err());
+    // new は後ろの省略できるフィールドだけ省ける
+    assert!(run_capture_with("record B { ?a, b }\nB.new(1);", false).is_err());
+}
+
+#[test]
+fn question_marks_elsewhere_are_still_ternaries() {
+    for src in [
+        "let a = true ? 1 : 2;",
+        "let a = 1; let b = true ?a : 2;",
+        "let b = ?a;",
+    ] {
+        let e = run_capture(src).unwrap_err();
+        assert_eq!(e.code, Code::Ternary, "{}", src);
+    }
+}
+
 #[test]
 fn lowercase_alias_is_reported_by_its_proper_name() {
     let msg = rejects("let x: string = 1;", Code::TypeMismatch);
@@ -451,7 +669,37 @@ fn shadowing_variable_does_not_change_reserved_type_annotation() {
     // 同名の変数があっても、静的検査は注釈を組み込みの型として読む
     let msg = rejects("let String = 1;\nlet x: String = 2;", Code::TypeMismatch);
     assert!(msg.contains("should be String, but it is Integer"), "{msg}");
-    let msg = rejects("let float = 'f';\nfunction f() { let y: float = 'a'; y }", Code::TypeMismatch);
+    let msg = rejects(
+        "let float = 'f';\nfunction f() { let y: float = 'a'; y }",
+        Code::TypeMismatch,
+    );
     assert!(msg.contains("should be Float, but it is String"), "{msg}");
-    assert_eq!(run("let String = 1; let x: String = 'a'; console.log(x, String);"), "a 1\n");
+    assert_eq!(
+        run("let String = 1; let x: String = 'a'; console.log(x, String);"),
+        "a 1\n"
+    );
+}
+
+#[test]
+fn removed_number_alias_suggests_number() {
+    let msg = rejects("let n: number = 1;", Code::Undefined);
+    assert!(msg.contains("`number` is not defined. Did you mean `Number`?"), "{msg}");
+}
+
+#[test]
+fn short_names_get_no_guess() {
+    let msg = rejects("record P : Q { a }", Code::Undefined);
+    assert!(!msg.contains("Did you mean"), "{msg}");
+    let msg = rejects("let x = 1; if x is Integer n { 1 }; n;", Code::Undefined);
+    assert!(!msg.contains("Did you mean"), "{msg}");
+}
+
+#[test]
+fn constable_explains_optional_and_field_types() {
+    let e = run_capture("record Bird { name: String, ?wings: Integer }\nBird { wings: 1 };").unwrap_err();
+    let s = e.render_constable("test.csp", "");
+    assert!(s.contains("`?` 付きは省略すると void"), "{s}");
+    let e = run_capture("record Bone { size: Integer }\nBone { size: 'big' };").unwrap_err();
+    let s = e.render_constable("test.csp", "");
+    assert!(s.contains("実行時には確かめていません"), "{s}");
 }

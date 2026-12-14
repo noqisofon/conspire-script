@@ -26,6 +26,10 @@ pub enum Code {
     NoMethod,
     Arity,
     Module,
+    Undefined,
+    UnknownField,
+    MissingField,
+    FieldTypeMismatch,
 }
 
 impl Code {
@@ -50,6 +54,10 @@ impl Code {
             Code::NoMethod => "C0016",
             Code::Arity => "C0017",
             Code::Module => "C0018",
+            Code::Undefined => "C0019",
+            Code::UnknownField => "C0020",
+            Code::MissingField => "C0021",
+            Code::FieldTypeMismatch => "C0022",
             Code::Runtime => "C1000",
         }
     }
@@ -74,6 +82,10 @@ impl Code {
             Code::NoMethod,
             Code::Arity,
             Code::Module,
+            Code::Undefined,
+            Code::UnknownField,
+            Code::MissingField,
+            Code::FieldTypeMismatch,
         ]
     }
 
@@ -101,6 +113,10 @@ impl Code {
             Code::TypeMismatch => "`{}` should be {}, but it is {}.",
             Code::NoMethod => "no method accepts `{}`.",
             Code::Arity => "`{}` takes {} argument(s), but {} were given.",
+            Code::Undefined => "`{}` is not defined.",
+            Code::UnknownField => "`{}` has no field `{}`.",
+            Code::MissingField => "`{}` is missing field(s) {}.",
+            Code::FieldTypeMismatch => "`{}` should be {}, but it is {}.",
             Code::Syntax | Code::Runtime | Code::Module => "{}",
         }
     }
@@ -153,6 +169,18 @@ impl Code {
                 "`{}` を受け取るメソッドがありません。\n`x.f(a)` は `f(x, a)` の書き換えで、どのメソッドに飛ぶかは引数の型で決まります。\n足りなければ `method` を足してください。\n型は `conspire interrogate` や `f.HOW` で確かめられます。"
             }
             Code::Arity => "`{}` は引数を {} 個取りますが、{} 個渡されています。",
+            Code::Undefined => {
+                "`{}` はここから見える所に定義されていません（打ち間違いか、`let` / `function` / `import` の書き忘れかもしれません）。\n変数と関数は、定義したブロックの中（と、その内側）からだけ見えます。\n`x.f` の `f` は関数（function / generic / method / レコードのアクセサ）だけから探します。変数に入れた関数は `f(x)` と書いてください。\n実行時にしか分からない名前なら、`@unchecked(\"理由\")` を付けると実行時の検査に任せられます。"
+            }
+            Code::UnknownField => {
+                "`{}` にフィールド `{}` はありません。\nレコードリテラル `T { ... }` には、`record T` で宣言したフィールド（親のフィールドを含む）だけを書けます。"
+            }
+            Code::FieldTypeMismatch => {
+                "フィールド `{}` は {} と宣言されていますが、ここでは {} です。\nレコードのフィールドの型注釈は、今は実行時には確かめていません。このまま進むと、注釈と違う値がレコードに入ります。"
+            }
+            Code::MissingField => {
+                "`{}` を作るにはフィールド {} も必要です。\nレコードリテラル `T { ... }` では、`?` の付いていないフィールドにはすべて値を書きます（`?` 付きは省略すると void）。"
+            }
             Code::Module => {
                 "{}\n1 ファイルが 1 モジュールです。公開する名前には `export` を付け、使う側は `import 'honi';` で読み込みます。\n別々のモジュールから同じ名前が来るとエラーになります。`import 'honi' { find };` のように名前を絞ってください。\n総称関数にメソッドを足したいときは、その総称関数を import してから `method` を書きます（別々に宣言した同じ名前の総称関数はまとめません）。\n同じファイルは一度だけ読み込まれ、循環する import はエラーです。"
             }
@@ -242,6 +270,16 @@ impl Diagnostic {
         out
     }
 
+    /// 「もしかして」の候補（未定義の名前・知らないフィールドのとき、最後の引数）
+    fn did_you_mean(&self) -> Option<&str> {
+        let i = match self.code {
+            Code::Undefined => 1,
+            Code::UnknownField => 2,
+            _ => return None,
+        };
+        self.args.get(i).map(String::as_str)
+    }
+
     pub fn is_runtime(&self) -> bool {
         self.code == Code::Runtime
     }
@@ -263,7 +301,18 @@ impl Diagnostic {
         } else {
             file.to_string()
         };
-        format!("{}{}: {}\n  --> {}", label, num, self.fill(self.code.short()), loc)
+        let hint = match self.did_you_mean() {
+            Some(s) => format!(" Did you mean `{}`?", s),
+            None => String::new(),
+        };
+        format!(
+            "{}{}: {}{}\n  --> {}",
+            label,
+            num,
+            self.fill(self.code.short()),
+            hint,
+            loc
+        )
     }
 
     /// `--check=constable` の出力
@@ -294,8 +343,14 @@ impl Diagnostic {
                         "^".repeat(self.len.max(1) as usize)
                     ));
                 }
+                if let Some(s) = self.did_you_mean() {
+                    out.push_str(&format!("  もしかして: `{}`\n", s));
+                }
                 if let Some(h) = self.code.hint() {
-                    let src_after = text.chars().skip(self.col as usize - 1 + self.len as usize).collect::<String>();
+                    let src_after = text
+                        .chars()
+                        .skip(self.col as usize - 1 + self.len as usize)
+                        .collect::<String>();
                     let h = self.fill(h).replace("{src}", src_after.trim());
                     out.push_str(&format!("  ヒント: {}\n", h));
                 }

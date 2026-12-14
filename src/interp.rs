@@ -104,6 +104,7 @@ fn builtin_type(name: &str, parent: Option<&Rc<TypeInfo>>) -> Rc<TypeInfo> {
         parent: parent.cloned(),
         fields: None,
         field_types: vec![],
+        optional: vec![],
         module: crate::module::BASE.into(),
         line: 0,
     })
@@ -824,10 +825,7 @@ impl Interp {
                                 .zip(&specs)
                                 .all(|(a, b)| self.spec_le(a, b) || self.spec_le(b, a))
                     };
-                    if let Some(m) = ms
-                        .iter()
-                        .find(|m| &*m.module == crate::module::BASE && overlaps(m))
-                    {
+                    if let Some(m) = ms.iter().find(|m| &*m.module == crate::module::BASE && overlaps(m)) {
                         let mut base: Vec<String> = m.specs.iter().map(spec_name).collect();
                         if m.variadic {
                             base.push("...".into());
@@ -867,7 +865,7 @@ impl Interp {
                 fields,
                 line,
             } => {
-                let (parent_ty, mut all_fields, mut field_types) = match parent {
+                let (parent_ty, mut all_fields, mut field_types, mut optional) = match parent {
                     Some(p) => {
                         let pt = self.resolve_type(p, env, *line)?;
                         let pf = pt.fields.clone().ok_or_else(|| {
@@ -875,9 +873,11 @@ impl Interp {
                         })?;
                         let mut pft = pt.field_types.clone();
                         pft.resize(pf.len(), vec![]);
-                        (pt, pf, pft)
+                        let mut po = pt.optional.clone();
+                        po.resize(pf.len(), false);
+                        (pt, pf, pft, po)
                     }
-                    None => (self.types.record.clone(), vec![], vec![]),
+                    None => (self.types.record.clone(), vec![], vec![], vec![]),
                 };
                 let inherited = all_fields.len();
                 for f in fields {
@@ -888,13 +888,20 @@ impl Interp {
                         ));
                     }
                     all_fields.push(f.name.clone());
-                    field_types.push(self.field_specs(&f.ty, name, env));
+                    let mut specs = self.field_specs(&f.ty, name, env);
+                    // 省略できるフィールドは void も入る（分からない型なら分からないまま）
+                    if f.optional && !specs.is_empty() && !specs.iter().any(|s| matches!(s, Spec::Void)) {
+                        specs.push(Spec::Void);
+                    }
+                    field_types.push(specs);
+                    optional.push(f.optional);
                 }
                 let ty = Rc::new(TypeInfo {
                     name: name.clone(),
                     parent: Some(parent_ty),
                     fields: Some(all_fields.clone()),
                     field_types,
+                    optional,
                     module: self.module.to_string(),
                     line: *line,
                 });
@@ -1085,10 +1092,18 @@ impl Interp {
                     vals[i] = Some(self.eval(fe, env)?);
                 }
                 let mut values = Vec::with_capacity(names.len());
-                for (n, v) in names.iter().zip(vals) {
-                    values.push(v.ok_or_else(|| {
-                        Diagnostic::runtime(format!("{} のフィールド `{}` がありません", name, n), e.line)
-                    })?);
+                for (i, (n, v)) in names.iter().zip(vals).enumerate() {
+                    values.push(match v {
+                        Some(v) => v,
+                        // `?wings` は省略すると void
+                        None if ty.optional.get(i).copied().unwrap_or(false) => Value::Void,
+                        None => {
+                            return Err(Diagnostic::runtime(
+                                format!("{} のフィールド `{}` がありません", name, n),
+                                e.line,
+                            ));
+                        }
+                    });
                 }
                 Value::record(ty, values)
             }
