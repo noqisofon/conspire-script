@@ -28,6 +28,8 @@ pub enum TypeExpr {
 pub struct Param {
     pub name: String,
     pub ty: TypeExpr,
+    /// レコードの省略できるフィールド（`?wings: Integer`）。省略すると void が入る。引数では常に false
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone)]

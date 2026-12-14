@@ -60,6 +60,9 @@ pub enum Tok {
     Bang,
     Pipe,
     At,
+    /// 名前の直前の `?`（レコードの省略できるフィールド `?wings: Integer`）。
+    /// それ以外の場所では三項演算子の打ち間違いとして C0005 にする
+    Question,
     Eof,
 }
 
@@ -272,7 +275,11 @@ impl<'a> Lexer<'a> {
                         col,
                     ));
                 }
-                return Err(Diagnostic::new(Code::Ternary, line, col, 1));
+                if self.peek().is_some_and(is_ident_start) {
+                    Tok::Question
+                } else {
+                    return Err(Diagnostic::new(Code::Ternary, line, col, 1));
+                }
             }
             other => return Err(Diagnostic::syntax(&format!("知らない文字です: `{}`", other), line, col)),
         };

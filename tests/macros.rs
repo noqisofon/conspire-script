@@ -89,7 +89,8 @@ fn template_bindings_are_invisible_outside() {
         console.log(x);
     ",
     );
-    assert_eq!(code, Code::Runtime, "{}", msg);
+    // 実行前の静的検査で「定義されていない」と分かる
+    assert_eq!(code, Code::Undefined, "{}", msg);
 }
 
 #[test]
@@ -302,7 +303,8 @@ fn definitions_inside_a_rejected_rule_do_not_leak() {
          console.log(m { macro zzz { {} => { 99 } } });
          console.log(zzz);",
     );
-    assert!(msg.contains("`zzz` は定義されていません"), "{}", msg);
+    // 実行前の静的検査で止まる
+    assert!(msg.contains("`zzz` is not defined"), "{}", msg);
     // 採用された規則の中の定義は使える
     assert_eq!(
         run("macro m { ($b:block) => { $b } }

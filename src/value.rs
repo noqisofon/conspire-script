@@ -97,6 +97,8 @@ pub struct TypeInfo {
     /// レコードならフィールドの型（静的検査が使う。候補の union、空なら分からない）。
     /// 自分自身や後から定義される型は指さない（`Rc` の循環を作らない）ので、そういう所は分からない扱い
     pub field_types: Vec<Vec<Spec>>,
+    /// レコードなら、フィールドごとに省略できるか（`?wings`。省略すると void が入る）。親のフィールドも含む
+    pub optional: Vec<bool>,
     pub module: String,
     pub line: u32,
 }

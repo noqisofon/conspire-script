@@ -418,13 +418,19 @@ impl Parser {
                 self.expect(&Tok::LBrace, "`{`")?;
                 let mut fields = Vec::new();
                 while !self.check(&Tok::RBrace) {
+                    // `?wings: Integer`：省略できるフィールド（省略すると void、型は `Integer | void`）
+                    let optional = self.eat(&Tok::Question);
                     let fname = self.ident("フィールド名")?;
                     let ty = if self.eat(&Tok::Colon) {
                         self.type_expr()?
                     } else {
                         TypeExpr::Any
                     };
-                    fields.push(Param { name: fname, ty });
+                    fields.push(Param {
+                        name: fname,
+                        ty,
+                        optional,
+                    });
                     if !self.eat(&Tok::Comma) && !self.eat(&Tok::Semi) {
                         break;
                     }
@@ -440,7 +446,11 @@ impl Parser {
             }
             Tok::Import => {
                 if self.nested > 0 {
-                    return Err(Diagnostic::syntax("`import` はファイルの一番外側に書いてください", t.line, t.col));
+                    return Err(Diagnostic::syntax(
+                        "`import` はファイルの一番外側に書いてください",
+                        t.line,
+                        t.col,
+                    ));
                 }
                 self.advance();
                 let module = match self.peek().clone() {
@@ -489,7 +499,11 @@ impl Parser {
             }
             Tok::Export => {
                 if self.nested > 0 {
-                    return Err(Diagnostic::syntax("`export` はファイルの一番外側に書いてください", t.line, t.col));
+                    return Err(Diagnostic::syntax(
+                        "`export` はファイルの一番外側に書いてください",
+                        t.line,
+                        t.col,
+                    ));
                 }
                 self.advance();
                 // `export class ...` のように、後ろがマクロならまず展開する
@@ -599,7 +613,11 @@ impl Parser {
             } else {
                 TypeExpr::Any
             };
-            out.push(Param { name, ty });
+            out.push(Param {
+                name,
+                ty,
+                optional: false,
+            });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -753,7 +771,13 @@ impl Parser {
     }
 
     fn expr_with(&mut self, allow_rec: bool) -> PResult<Expr> {
-        self.or_expr(allow_rec)
+        let e = self.or_expr(allow_rec)?;
+        // `c ?a : b`（`?` の直後に名前）も三項演算子の打ち間違い
+        if self.check(&Tok::Question) {
+            let t = self.at(self.pos).clone();
+            return Err(Diagnostic::new(Code::Ternary, t.line, t.col, 1));
+        }
+        Ok(e)
     }
 
     fn or_expr(&mut self, r: bool) -> PResult<Expr> {
@@ -1031,6 +1055,7 @@ impl Parser {
             })
         };
         match t.tok.clone() {
+            Tok::Question => Err(Diagnostic::new(Code::Ternary, t.line, t.col, 1)),
             Tok::Int(n) => {
                 self.advance();
                 mk(ExprKind::Int(n))
@@ -1065,6 +1090,7 @@ impl Parser {
                         params: vec![Param {
                             name,
                             ty: TypeExpr::Any,
+                            optional: false,
                         }],
                         body,
                     });

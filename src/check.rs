@@ -126,6 +126,9 @@ struct Frame {
     vars: HashMap<String, Var>,
     /// このブロックで定義された function / generic / method の名前（裸の名前の解決用）
     funcs: HashSet<String>,
+    /// このブロックで（どこかで）`let` / `record` する名前。まだ束縛していなくても、
+    /// 中の関数やラムダが後から呼ばれれば見えるので「定義されている」とみなす（未定義の名前の検査用）
+    declared: HashSet<String>,
 }
 
 /// レコードの型と、フィールドの（名前, 型）
@@ -343,7 +346,9 @@ impl<'a> Checker<'a> {
     /// 実行時の型が覚えているフィールドの型（分からなければ Any）
     fn field_ty(&self, t: &Rc<TypeInfo>, i: usize) -> Ty {
         match t.field_types.get(i) {
-            Some(specs) if !specs.is_empty() => specs.iter().map(|s| self.ty_of_spec(s)).reduce(join).unwrap_or(Ty::Any),
+            Some(specs) if !specs.is_empty() => {
+                specs.iter().map(|s| self.ty_of_spec(s)).reduce(join).unwrap_or(Ty::Any)
+            }
             _ => Ty::Any,
         }
     }
@@ -421,13 +426,18 @@ impl<'a> Checker<'a> {
             parent,
             fields: None,
             field_types: vec![],
+            optional: vec![],
             module: String::new(),
             line: 0,
         });
         // フィールドの型は自分自身を指すこともあるので、型を登録してから解決する
         self.records.insert(name.to_string(), Some((ty.clone(), vec![])));
         for p in &def.1 {
-            let t = self.type_expr(&p.ty);
+            let mut t = self.type_expr(&p.ty);
+            // `?wings: Integer` は省略すると void なので `Integer | void`
+            if p.optional {
+                t = join(t, Ty::void());
+            }
             fields.push((p.name.clone(), t));
         }
         let r = Some((ty, fields));
@@ -614,10 +624,15 @@ impl<'a> Checker<'a> {
                 Stmt::Function { name, .. } | Stmt::Generic { name, .. } | Stmt::Method { name, .. } => {
                     self.frames.last_mut().unwrap().funcs.insert(name.clone());
                 }
-                Stmt::Record { fields, .. } => {
-                    for f in fields {
-                        self.frames.last_mut().unwrap().funcs.insert(f.name.clone());
+                Stmt::Record { name, fields, .. } => {
+                    let f = self.frames.last_mut().unwrap();
+                    f.declared.insert(name.clone());
+                    for x in fields {
+                        f.funcs.insert(x.name.clone());
                     }
+                }
+                Stmt::Let { name, .. } => {
+                    self.frames.last_mut().unwrap().declared.insert(name.clone());
                 }
                 _ => {}
             }
@@ -648,9 +663,13 @@ impl<'a> Checker<'a> {
                 mutable,
                 ty,
                 value,
-                ..
+                line,
+                col,
             } => {
                 let vt = self.expr(value);
+                if let Some(t) = ty {
+                    self.check_type_names(t, *line, *col);
+                }
                 let declared = ty.as_ref().map(|t| self.type_expr(t));
                 if let Some(d) = &declared {
                     self.check_fits(&vt, d, value, name);
@@ -669,13 +688,23 @@ impl<'a> Checker<'a> {
                         }
                         return;
                     }
+                    if f.declared.contains(name) {
+                        return;
+                    }
+                }
+                // 変数がどこにもない（関数ならそれは実行時に「関数なので代入できません」と教える）
+                if !self.visible(name) {
+                    self.undefined(name, *line, *col);
                 }
             }
             Stmt::SetMember { recv, value, .. } => {
                 self.expr(recv);
                 self.expr(value);
             }
-            Stmt::Function { params, body, .. } | Stmt::Method { params, body, .. } => {
+            Stmt::Function { params, body, line, .. } | Stmt::Method { params, body, line, .. } => {
+                for p in params {
+                    self.check_type_names(&p.ty, *line, 0);
+                }
                 self.push();
                 for p in params {
                     let t = self.type_expr(&p.ty);
@@ -687,7 +716,18 @@ impl<'a> Checker<'a> {
                 self.expr(body);
                 self.pop();
             }
-            Stmt::Record { name, .. } => {
+            Stmt::Record {
+                name,
+                parent,
+                fields,
+                line,
+            } => {
+                if let Some(p) = parent {
+                    self.check_type_names(&TypeExpr::Named(p.clone()), *line, 0);
+                }
+                for f in fields {
+                    self.check_type_names(&f.ty, *line, 0);
+                }
                 let t = match self.records.get(name) {
                     Some(Some((t, _))) => Ty::one(Atom::TypeOf(t.clone())),
                     _ => Ty::Any,
@@ -738,7 +778,12 @@ impl<'a> Checker<'a> {
             ExprKind::Str(_) => Ty::one(Atom::Inst(tys.string.clone())),
             ExprKind::Ident(n) => match self.bare(n) {
                 Some(t) => t,
-                None => Ty::Any,
+                None => {
+                    if !self.visible(n) {
+                        self.undefined(n, e.line, e.col);
+                    }
+                    Ty::Any
+                }
             },
             ExprKind::List(xs) => {
                 for x in xs {
@@ -747,18 +792,8 @@ impl<'a> Checker<'a> {
                 Ty::one(Atom::Inst(self.it.types.list.clone()))
             }
             ExprKind::RecordLit { name, fields } => {
-                for (_, v) in fields {
-                    self.expr(v);
-                }
-                match self.records.get(name) {
-                    Some(Some((t, _))) => Ty::one(Atom::Inst(t.clone())),
-                    Some(None) => Ty::Any,
-                    // import したレコード（と REPL で前に定義したレコード）は実行時の型
-                    None => match self.named(name) {
-                        Some(t) if t.fields.is_some() => Ty::one(Atom::Inst(t)),
-                        _ => Ty::Any,
-                    },
-                }
+                let tys: Vec<Ty> = fields.iter().map(|(_, v)| self.expr(v)).collect();
+                self.record_lit(name, fields, &tys, e)
             }
             ExprKind::Unary { op, expr } => {
                 let t = self.expr(expr);
@@ -788,8 +823,13 @@ impl<'a> Checker<'a> {
                 self.boolean(&a, l);
                 // 右辺は左辺が成り立ったときだけ評価される
                 let (then_n, _) = self.cond_facts(l);
+                // `if x is T t && t.ok` の右辺では t が見える（if の条件のときだけだが、ここでは区別しない）
+                let binds = self.cond_binds(l);
                 self.push();
                 self.apply_facts(&then_n);
+                for (n, t) in binds {
+                    self.bind(&n, t, false);
+                }
                 let b = self.expr(r);
                 self.pop();
                 self.boolean(&b, r);
@@ -810,6 +850,10 @@ impl<'a> Checker<'a> {
                 let arg_tys: Vec<Ty> = args.iter().map(|a| self.expr(a)).collect();
                 match &callee.kind {
                     ExprKind::Ident(n) if self.bare(n).is_none() => {
+                        if !self.visible(n) {
+                            self.undefined(n, callee.line, callee.col);
+                            return Ty::Any;
+                        }
                         let exprs: Vec<&Expr> = args.iter().collect();
                         self.call(n, &exprs, &arg_tys, e)
                     }
@@ -823,6 +867,16 @@ impl<'a> Checker<'a> {
                 let mut exprs: Vec<&Expr> = vec![recv];
                 exprs.extend(args.iter());
                 let tys: Vec<Ty> = exprs.iter().map(|a| self.expr(a)).collect();
+                if !self.visible_func(name) {
+                    // `x.f` は関数の名前空間だけを見る
+                    let sugg = self.suggest(name, self.func_names());
+                    let mut d = Diagnostic::new(Code::Undefined, e.line, e.col, 1).arg(name);
+                    if let Some(s) = sugg {
+                        d = d.arg(&s);
+                    }
+                    self.report(d);
+                    return Ty::Any;
+                }
                 self.call(name, &exprs, &tys, e)
             }
             ExprKind::Index { target, index } => {
@@ -843,6 +897,7 @@ impl<'a> Checker<'a> {
                 let t = self.expr(expr);
                 let key: *const Expr = &**expr;
                 self.is_subject.insert(key, t);
+                self.pattern_type_names(pat, e.line, e.col);
                 self.pattern_exprs(pat);
                 Ty::one(Atom::Inst(self.it.types.boolean.clone()))
             }
@@ -869,6 +924,9 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Block(stmts, tail) => self.block(stmts, tail.as_deref(), true),
             ExprKind::Lambda { params, body } => {
+                for p in params {
+                    self.check_type_names(&p.ty, e.line, e.col);
+                }
                 self.push();
                 for p in params {
                     let t = self.type_expr(&p.ty);
@@ -1064,6 +1122,237 @@ impl<'a> Checker<'a> {
             }
         }
         ret
+    }
+
+    // -------------------------------------------------------------- 未定義の名前
+
+    /// 裸の名前（変数か関数）がどこかで定義されているか。
+    /// スコープの中で後から `let` する名前も、中の関数から後で見えることがあるので含める
+    fn visible(&self, n: &str) -> bool {
+        self.frames
+            .iter()
+            .any(|f| f.vars.contains_key(n) || f.funcs.contains(n) || f.declared.contains(n))
+            || self.it.globals.lookup(n).is_some()
+    }
+
+    /// `x.f` の `f`：関数の名前空間だけを見る
+    fn visible_func(&self, n: &str) -> bool {
+        self.frames.iter().any(|f| f.funcs.contains(n)) || self.it.globals.lookup_func(n).is_some()
+    }
+
+    /// 型の名前。レコードはプログラム全体から名前で集めてあるので、定義の場所や順番は見ない
+    fn visible_type(&self, n: &str) -> bool {
+        self.record_defs.contains_key(n)
+            || self
+                .frames
+                .iter()
+                .any(|f| f.vars.contains_key(n) || f.declared.contains(n))
+            || self.it.globals.lookup(n).is_some()
+    }
+
+    fn undefined(&mut self, name: &str, line: u32, col: u32) {
+        if self.quiet > 0 {
+            return;
+        }
+        let sugg = self.suggest(name, self.var_and_func_names());
+        self.report_undefined(name, sugg, line, col);
+    }
+
+    fn report_undefined(&mut self, name: &str, sugg: Option<String>, line: u32, col: u32) {
+        let mut d = Diagnostic::new(Code::Undefined, line, col, name.chars().count()).arg(name);
+        if let Some(s) = sugg {
+            d = d.arg(&s);
+        }
+        self.report(d);
+    }
+
+    /// 型注釈の中の型の名前が定義されているか（`List[T]` の `T` は実行時にも見ないので見ない）
+    fn check_type_names(&mut self, t: &TypeExpr, line: u32, col: u32) {
+        match t {
+            TypeExpr::Any | TypeExpr::Void => {}
+            TypeExpr::Named(n) => {
+                if !self.visible_type(n) && self.quiet == 0 {
+                    let sugg = self.suggest(n, self.type_names());
+                    self.report_undefined(n, sugg, line, col);
+                }
+            }
+            TypeExpr::Apply(n, args) if n == "Type" => {
+                for a in args {
+                    self.check_type_names(a, line, col);
+                }
+            }
+            TypeExpr::Apply(n, _) => self.check_type_names(&TypeExpr::Named(n.clone()), line, col),
+            TypeExpr::Union(alts) => {
+                for a in alts {
+                    self.check_type_names(a, line, col);
+                }
+            }
+        }
+    }
+
+    fn pattern_type_names(&mut self, p: &Pattern, line: u32, col: u32) {
+        match p {
+            Pattern::Type { ty, fields, .. } => {
+                self.check_type_names(ty, line, col);
+                for (_, sub) in fields.iter().flatten() {
+                    self.pattern_type_names(sub, line, col);
+                }
+            }
+            Pattern::List { items, .. } => {
+                for i in items {
+                    self.pattern_type_names(i, line, col);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 見えている名前を、外側のスコープ（REPL のグローバル、import、prelude）まで集める
+    fn scope_names(&self, vars: bool, funcs: bool) -> Vec<String> {
+        let mut out = vec![];
+        for f in &self.frames {
+            if vars {
+                out.extend(f.vars.keys().cloned());
+                out.extend(f.declared.iter().cloned());
+            }
+            if funcs {
+                out.extend(f.funcs.iter().cloned());
+            }
+        }
+        let mut scope = Some(self.it.globals.clone());
+        while let Some(s) = scope {
+            if vars {
+                out.extend(s.vars.borrow().keys().cloned());
+            }
+            if funcs {
+                out.extend(s.funcs.borrow().keys().cloned());
+            }
+            scope = s.parent.clone();
+        }
+        out
+    }
+
+    fn var_and_func_names(&self) -> Vec<String> {
+        self.scope_names(true, true)
+    }
+
+    fn func_names(&self) -> Vec<String> {
+        self.scope_names(false, true)
+    }
+
+    fn type_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.record_defs.keys().cloned().collect();
+        let mut scope = Some(self.it.globals.clone());
+        while let Some(s) = scope {
+            for (n, b) in s.vars.borrow().iter() {
+                if matches!(b.value, Value::Type(_)) {
+                    out.push(n.clone());
+                }
+            }
+            scope = s.parent.clone();
+        }
+        out
+    }
+
+    /// 打ち間違いらしい近い名前を一つ（なければ None）
+    fn suggest(&self, name: &str, cands: Vec<String>) -> Option<String> {
+        suggest(name, cands)
+    }
+
+    // -------------------------------------------------------------- レコードリテラル
+
+    /// レコードの省略できるフィールド（`?wings`）の名前。親のものも含む
+    fn optional_fields(&self, name: &str) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let mut cur = Some(name.to_string());
+        let mut seen = 0;
+        while let Some(n) = cur.take() {
+            seen += 1;
+            if seen > 64 {
+                break;
+            }
+            match self.record_defs.get(&n) {
+                Some(Some(d)) => {
+                    out.extend(d.fields.iter().filter(|p| p.optional).map(|p| p.name.clone()));
+                    cur = d.parent.clone();
+                }
+                Some(None) => break,
+                None => {
+                    if let Some(t) = self.named(&n)
+                        && let Some(fs) = &t.fields
+                    {
+                        for (f, o) in fs.iter().zip(&t.optional) {
+                            if *o {
+                                out.insert(f.clone());
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// `T { f: v, ... }`：フィールドの過不足と、値の型を見る。型が分からないレコードは黙る
+    fn record_lit(&mut self, name: &str, fields: &[(String, Expr)], tys: &[Ty], e: &Expr) -> Ty {
+        let optional = self.optional_fields(name);
+        let (ty, defs): RecordTy = match self.records.get(name) {
+            Some(Some(r)) => r.clone(),
+            // 同じ名前のレコードが二つあるなど
+            Some(None) => return Ty::Any,
+            // import したレコード（と REPL で前に定義したレコード）は実行時の型
+            None => match self.named(name) {
+                Some(t) => match &t.fields {
+                    Some(names) => {
+                        let defs = names
+                            .iter()
+                            .enumerate()
+                            .map(|(i, n)| (n.clone(), self.field_ty(&t, i)))
+                            .collect();
+                        (t.clone(), defs)
+                    }
+                    // 組み込みの型など（実行時に「レコードではない」と教える）
+                    None => return Ty::Any,
+                },
+                None => {
+                    if !self.visible_type(name) && self.quiet == 0 {
+                        let sugg = self.suggest(name, self.type_names());
+                        self.report_undefined(name, sugg, e.line, e.col);
+                    }
+                    return Ty::Any;
+                }
+            },
+        };
+        let len = name.chars().count();
+        for (f, _) in fields {
+            if !defs.iter().any(|(n, _)| n == f) {
+                let sugg = suggest(f, defs.iter().map(|(n, _)| n.clone()).collect());
+                let mut d = Diagnostic::new(Code::UnknownField, e.line, e.col, len).arg(name).arg(f);
+                if let Some(s) = sugg {
+                    d = d.arg(&s);
+                }
+                self.report(d);
+            }
+        }
+        let missing: Vec<String> = defs
+            .iter()
+            .filter(|(n, _)| !optional.contains(n) && !fields.iter().any(|(f, _)| f == n))
+            .map(|(n, _)| format!("`{}`", n))
+            .collect();
+        if !missing.is_empty() {
+            let d = Diagnostic::new(Code::MissingField, e.line, e.col, len)
+                .arg(name)
+                .arg(&missing.join(", "));
+            self.report(d);
+        }
+        for ((f, v), t) in fields.iter().zip(tys) {
+            if let Some((_, ft)) = defs.iter().find(|(n, _)| n == f) {
+                let ft = ft.clone();
+                self.check_fits(t, &ft, v, &format!("{}.{}", name, f));
+            }
+        }
+        Ty::one(Atom::Inst(ty))
     }
 
     // -------------------------------------------------------------- 絞り込み
@@ -1276,6 +1565,53 @@ impl<'a> Checker<'a> {
             ),
         }
     }
+}
+
+/// 打ち間違いらしい近い名前を一つ。並べ替え一つ（`cuont` → `count`）も一歩と数える。
+/// 短い名前は一文字違いまで、それより長い名前は二文字違いまで
+fn suggest(name: &str, mut cands: Vec<String>) -> Option<String> {
+    let a: Vec<char> = name.chars().collect();
+    let limit = if a.len() <= 4 { 1 } else { 2 };
+    cands.sort();
+    cands.dedup();
+    let mut best: Option<(usize, String)> = None;
+    for c in cands {
+        if c == name || crate::macros::strip_marks_in(&c) != c {
+            continue;
+        }
+        let b: Vec<char> = c.chars().collect();
+        if a.len().abs_diff(b.len()) > limit {
+            continue;
+        }
+        let d = osa_distance(&a, &b);
+        if d <= limit && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+            best = Some((d, c));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+/// 編集距離（隣り合う二文字の入れ替えも一歩）
+fn osa_distance(a: &[char], b: &[char]) -> usize {
+    let (n, m) = (a.len(), b.len());
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, v) in d[0].iter_mut().enumerate() {
+        *v = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = v;
+        }
+    }
+    d[n][m]
 }
 
 fn merge_facts(mut a: Vec<(String, Ty)>, b: Vec<(String, Ty)>) -> Vec<(String, Ty)> {

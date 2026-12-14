@@ -294,7 +294,11 @@ pub fn install(it: &mut Interp) {
             _ => unreachable!(),
         };
         let fields = t.fields.clone().unwrap_or_default();
-        if a.len() - 1 != fields.len() {
+        // 後ろの省略できるフィールド（`?wings`）は渡さなくてよい（void が入る）
+        let given = a.len() - 1;
+        let omittable =
+            given <= fields.len() && (given..fields.len()).all(|i| t.optional.get(i).copied().unwrap_or(false));
+        if !omittable {
             return err(
                 format!(
                     "`{}.new` は既定ではフィールド（{}）を順に受け取ります。{}個渡されました",
@@ -306,7 +310,9 @@ pub fn install(it: &mut Interp) {
             );
         }
         let _ = it;
-        Ok(Value::record(t, a[1..].to_vec()))
+        let mut values = a[1..].to_vec();
+        values.resize(fields.len(), Value::Void);
+        Ok(Value::record(t, values))
     });
 
     // ---- 文字列にする
