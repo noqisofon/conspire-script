@@ -700,6 +700,7 @@ fn walk_stmt(s: &mut Stmt, f: &mut impl FnMut(&mut String, Role)) {
         }
         Stmt::Import { name, .. } => f(name, Role::Item),
         Stmt::Expr(e) => walk_expr(e, f),
+        Stmt::Unchecked { stmt, .. } => walk_stmt(stmt, f),
     }
 }
 

@@ -17,8 +17,9 @@ fn fails_with(src: &str, code: Code) {
     }
 }
 
+/// 静的検査を外して（`--unchecked` と同じ）、実行時のエラーを確かめる
 fn runtime_error(src: &str) -> String {
-    match run_capture(src) {
+    match conspire::run_capture_with(src, false) {
         Ok(out) => panic!("エラーを期待しましたが成功しました: {}", out),
         Err(d) => {
             assert_eq!(d.code, Code::Runtime, "{}", d.render_short("test.csp"));
@@ -414,7 +415,10 @@ fn variables_and_functions_live_in_separate_namespaces() {
     // 裸の名前は変数が先
     assert!(runtime_error("let length = 2; length([1]);").contains("呼び出せません"));
     // 関数を値として渡すのはそのまま
-    assert_eq!(run("console.log([1, 2, 3, 4].filter(even?), [1, 2].map(toString));"), "[2, 4] ['1', '2']\n");
+    assert_eq!(
+        run("console.log([1, 2, 3, 4].filter(even?), [1, 2].map(toString));"),
+        "[2, 4] ['1', '2']\n"
+    );
 }
 
 #[test]

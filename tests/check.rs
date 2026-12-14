@@ -1,0 +1,339 @@
+//! 実行前の静的検査のテスト。
+//!
+//! 誤検出（正しいプログラムを止めてしまう）を見つけたら、ここに「通るべきプログラム」として足してから直す。
+
+use conspire::diag::Code;
+use conspire::{Interp, eval_repl, run_capture, run_capture_with};
+
+fn run(src: &str) -> String {
+    match run_capture(src) {
+        Ok(out) => out,
+        Err(d) => panic!("失敗しました: {}", d.render_short("test.csp")),
+    }
+}
+
+/// 静的検査で止まること。実行前に止まるので、console.log の出力は出ない
+fn rejects(src: &str, code: Code) -> String {
+    match run_capture(src) {
+        Ok(out) => panic!("{:?} を期待しましたが成功しました: {}", code, out),
+        Err(d) => {
+            assert_eq!(d.code, code, "{}", d.render_short("test.csp"));
+            d.render_short("test.csp")
+        }
+    }
+}
+
+/// 静的検査は通り、実行時のエラーで止まること
+fn runtime_error(src: &str) -> String {
+    match run_capture(src) {
+        Ok(out) => panic!("エラーを期待しましたが成功しました: {}", out),
+        Err(d) => {
+            assert_eq!(d.code, Code::Runtime, "{}", d.render_short("test.csp"));
+            d.args[0].clone()
+        }
+    }
+}
+
+const MAYBE: &str = "let a = 1; let hoge: string | void = if eq?(a, 2) { 'ほげ' };\n";
+
+// ---------------------------------------------------------------- void かもしれない
+
+#[test]
+fn member_call_on_maybe_void_is_rejected() {
+    let msg = rejects(&format!("{}console.log(hoge.length);", MAYBE), Code::MaybeVoid);
+    assert!(msg.contains("`hoge` may be void"), "{}", msg);
+    assert!(msg.contains("test.csp:2:13"), "{}", msg);
+    // 注釈がなくても、else のない if から T | void が付く
+    rejects("let a = 1; let h = if eq?(a, 2) { 'x' }; h.length;", Code::MaybeVoid);
+    // 裸の呼び出しも同じ
+    rejects(&format!("{}length(hoge);", MAYBE), Code::MaybeVoid);
+    // 必ず void の値も
+    rejects("let h = void; h.length;", Code::MaybeVoid);
+}
+
+#[test]
+fn rejected_before_anything_runs() {
+    // 静的検査は実行前なので、前の行の出力も出ない
+    let src = format!("console.log('前');\n{}console.log(hoge.length);", MAYBE);
+    let mut it = Interp::new("test.csp");
+    it.captured = Some(String::new());
+    assert!(conspire::run_source(&mut it, &src).is_err());
+    assert_eq!(it.captured.as_deref(), Some(""));
+}
+
+#[test]
+fn operators_on_maybe_void_are_rejected() {
+    rejects("let a = 1; let n = if eq?(a, 2) { 1 }; n + 1;", Code::MaybeVoid);
+    rejects("let a = 1; let n = if eq?(a, 2) { 1 }; n < 3;", Code::MaybeVoid);
+    rejects(
+        "let a = 1; let xs = if eq?(a, 2) { [1] }; for x in xs { x; }",
+        Code::MaybeVoid,
+    );
+}
+
+#[test]
+fn accessor_returns_field_type() {
+    let src = "record P { name: string | void }\nlet p = P { name: void };\np.name.length;";
+    rejects(src, Code::MaybeVoid);
+    // void でないフィールドは通る
+    assert_eq!(
+        run("record P { name: string } let p = P { name: 'ぴよ' }; console.log(p.name.length);"),
+        "2\n"
+    );
+}
+
+// ---------------------------------------------------------------- is による絞り込み
+
+#[test]
+fn is_narrows_in_both_branches() {
+    let src = format!(
+        "{}
+        if hoge is void {{ console.log('なし'); }} else {{ console.log(hoge.length); }}
+        if hoge is string s {{ console.log(s.length); }}
+        if hoge is string {{ console.log(hoge.length); }}
+        if !(hoge is void) {{ console.log(hoge.length); }}
+        if void?(hoge) {{ console.log('なし'); }} else {{ console.log(hoge.length); }}
+        if hoge is string && hoge.length > 0 {{ console.log('ある'); }}
+        if hoge is void || hoge.length > 0 {{ console.log('どちらか'); }}
+        console.log(hoge.orElse('既定').length);
+        let n = if hoge is void {{ 0 }} else {{ hoge.length }};
+        console.log(n + 1);",
+        MAYBE
+    );
+    assert_eq!(run(&src), "なし\nなし\nどちらか\n2\n1\n");
+}
+
+#[test]
+fn narrowing_stays_inside_the_branch() {
+    rejects(
+        &format!("{}if hoge is void {{ 0 }} else {{ 1 }}; hoge.length;", MAYBE),
+        Code::MaybeVoid,
+    );
+    // then 側では void
+    rejects(&format!("{}if hoge is void {{ hoge.length }};", MAYBE), Code::MaybeVoid);
+}
+
+#[test]
+fn record_patterns_bind_field_types() {
+    let src = "record P { name: string | void }
+        let p = P { name: 'ぴよ' };
+        if p is P { name: n } { n.length; }";
+    rejects(src, Code::MaybeVoid);
+    let ok = "record P { name: string | void }
+        let p = P { name: 'ぴよ' };
+        if p is P { name: n } && n is string s { console.log(s.length); }";
+    assert_eq!(run(ok), "2\n");
+}
+
+// ---------------------------------------------------------------- 型注釈と呼び出し
+
+#[test]
+fn let_annotation_mismatch() {
+    let msg = rejects("let x: string = 1;", Code::TypeMismatch);
+    assert!(msg.contains("`x` should be String, but it is Integer"), "{}", msg);
+    rejects("let a = 1; let x: string = if eq?(a, 1) { 'a' };", Code::MaybeVoid);
+    rejects("let x: Integer = 1.5;", Code::TypeMismatch);
+    // 数値塔：Integer は Number として通る
+    assert_eq!(run("let x: Number = 1; console.log(x);"), "1\n");
+}
+
+#[test]
+fn function_arguments_and_arity() {
+    let msg = rejects("function double(x: Integer) { x * 2 } double('a');", Code::TypeMismatch);
+    assert!(msg.contains("`x` should be Integer, but it is String"), "{}", msg);
+    rejects("function double(x: Integer) { x * 2 } double(1, 2);", Code::Arity);
+    // 型の分からない値は通す
+    assert_eq!(
+        run("function double(x: Integer) { x * 2 } function f(y) { double(y) } console.log(f(2));"),
+        "4\n"
+    );
+}
+
+#[test]
+fn no_method_for_known_types() {
+    let msg = rejects("method f(x: Integer) { x } f('a');", Code::NoMethod);
+    assert!(msg.contains("`f(String)`"), "{}", msg);
+    rejects("3.length;", Code::NoMethod);
+    rejects(
+        "record A { x: Integer } record B { y: Integer } let b = B { y: 1 }; b.x;",
+        Code::NoMethod,
+    );
+    // union の候補のどれかでも受け取れなければ止める
+    rejects(
+        "let a = 1; let v: Integer | string = if eq?(a, 1) { 1 } else { 'a' }; v.length;",
+        Code::NoMethod,
+    );
+}
+
+#[test]
+fn subtypes_may_be_more_specific_at_runtime() {
+    // 静的には Bird でも、実行時は Piyo かもしれないので止めない
+    let src = "record Bird { name: string }
+        record Piyo : Bird { size: Integer }
+        let b: Bird = Piyo { name: 'ぴよ', size: 1 };
+        console.log(b.size);";
+    assert_eq!(run(src), "1\n");
+}
+
+#[test]
+fn user_methods_can_accept_void() {
+    let src = format!(
+        "{}method describe(x: void) {{ 'なし' }}
+        method describe(x: string) {{ x }}
+        console.log(describe(hoge));",
+        MAYBE
+    );
+    assert_eq!(run(&src), "なし\n");
+}
+
+#[test]
+fn conditions_must_be_boolean() {
+    rejects("if 1 { 2 }", Code::NonBooleanCondition);
+    rejects("while 'a' { 1; }", Code::NonBooleanCondition);
+    rejects(
+        "let a = 1; let b = if eq?(a, 1) { true }; if b { 1 }",
+        Code::NonBooleanCondition,
+    );
+    rejects("!1;", Code::NonBooleanCondition);
+}
+
+#[test]
+fn let_reassign_is_found_without_running() {
+    // f は呼ばれないが、書いた時点で止める
+    rejects("let n = 0; function f() { n = 1; }", Code::LetReassign);
+    assert_eq!(run("let! n = 0; function f() { n = 1; } f(); console.log(n);"), "1\n");
+}
+
+// ---------------------------------------------------------------- 分からない所は黙る
+
+#[test]
+fn unknown_types_are_left_to_runtime() {
+    // 注釈のない引数
+    assert_eq!(run("function f(x) { x.length } console.log(f('abc'));"), "3\n");
+    // let! は型を付けない
+    assert_eq!(run("let! h = void; h = 'ab'; console.log(h.length);"), "2\n");
+    // 組み込み関数の戻り値
+    assert_eq!(run("let xs = [1, 2]; console.log(xs.length + 1);"), "3\n");
+    // ラムダの呼び出し
+    assert_eq!(run("let f = x => x + 1; console.log(f(1));"), "2\n");
+    // 通らない枝は検査しても止めない
+    assert_eq!(
+        run("let xs = [1]; if xs is [] { console.log('空'); } else { console.log('ある'); }"),
+        "ある\n"
+    );
+}
+
+#[test]
+fn type_values_and_new() {
+    let src = "record Piyo { name: string }
+        let p = Piyo.new('ぴよ');
+        console.log(p.name);
+        method new(t: Type[Piyo]) { Piyo { name: '名無し' } }
+        console.log(Piyo.new().name);";
+    assert_eq!(run(src), "ぴよ\n名無し\n");
+}
+
+#[test]
+fn corpse_classes_and_macros_are_checked_after_expansion() {
+    let src = "import corpse;
+        class Piyo {
+          name: string | void;
+          speak(self) { 'ぴよ！' }
+          nameLength(self) { self.name.length }
+        }";
+    // self には class の型が付くので、展開した後のメソッドの中で見つかる
+    rejects(src, Code::MaybeVoid);
+    let ok = "import corpse;
+        class Piyo {
+          name: string;
+          speak(self) { 'ぴよ！' }
+        }
+        macro swap {
+          { ($a:ident, $b:ident) } => { let tmp = $a; let $a = $b; let $b = tmp; }
+        }
+        let x = 'a'; let y = 'b';
+        swap(x, y);
+        console.log(Piyo { name: 'p' }.speak(), x, y);";
+    assert_eq!(run(ok), "ぴよ！ b a\n");
+}
+
+// ---------------------------------------------------------------- 外し方
+
+#[test]
+fn unchecked_statement_leaves_it_to_runtime() {
+    let msg = runtime_error(&format!(
+        "{}@unchecked(\"実行時に確かめる\") let n = hoge.length;",
+        MAYBE
+    ));
+    assert!(msg.contains("length(Void)"), "{}", msg);
+}
+
+#[test]
+fn unchecked_function_and_block() {
+    let f = format!(
+        "{}@unchecked(\"呼ぶ前に確かめてある\")
+        function f() {{ hoge.length }}
+        @unchecked(\"ここもまとめて\") {{
+          let x: string = 1;
+        }}
+        console.log('ok');",
+        MAYBE
+    );
+    // 静的には通り、ブロックの中の注釈は実行時に止まる
+    assert!(runtime_error(&f).contains("`x` は string のはず"));
+    // 外の文には効かない
+    rejects(
+        &format!(
+            "{}@unchecked(\"f だけ\") function f() {{ hoge.length }} hoge.length;",
+            MAYBE
+        ),
+        Code::MaybeVoid,
+    );
+}
+
+#[test]
+fn unchecked_needs_a_reason_and_alibi_is_not_unchecked() {
+    let e = run_capture("@unchecked let x = 1;").unwrap_err();
+    assert_eq!(e.code, Code::Syntax);
+    let e = run_capture("@unchecked() let x = 1;").unwrap_err();
+    assert_eq!(e.code, Code::Syntax);
+    // @alibi は profiler 向けの言い訳で、型検査は外さない
+    rejects("@alibi(\"軽い\") let x: string = 1;", Code::TypeMismatch);
+}
+
+#[test]
+fn underscore_annotation_forgets_the_type() {
+    let msg = runtime_error(&format!("{}let h: _ = hoge; h.length;", MAYBE));
+    assert!(msg.contains("length(Void)"), "{}", msg);
+}
+
+#[test]
+fn whole_program_can_be_unchecked() {
+    let src = format!("{}console.log(hoge.length);", MAYBE);
+    let e = run_capture_with(&src, false).unwrap_err();
+    assert_eq!(e.code, Code::Runtime);
+}
+
+#[test]
+fn repl_uses_values_from_earlier_inputs() {
+    let mut it = Interp::new("repl");
+    eval_repl(&mut it, "let h = void;").unwrap();
+    let e = eval_repl(&mut it, "h.length").err().expect("止まるはず");
+    assert_eq!(e.code, Code::MaybeVoid);
+    eval_repl(&mut it, "method describe(x: void) { 'なし' }").unwrap();
+    assert!(eval_repl(&mut it, "describe(h)").is_ok());
+    // let! のグローバルは型を付けない
+    eval_repl(&mut it, "let! m = void;").unwrap();
+    eval_repl(&mut it, "m = 'abc';").unwrap();
+    assert!(eval_repl(&mut it, "m.length").is_ok());
+}
+
+#[test]
+fn examples_pass_the_checker() {
+    for f in ["examples/piyo.csp", "examples/macros.csp"] {
+        let src = std::fs::read_to_string(f).unwrap();
+        if let Err(d) = run_capture(&src) {
+            panic!("{}: {}", f, d.render_short(f));
+        }
+    }
+}

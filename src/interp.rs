@@ -46,6 +46,8 @@ pub struct Interp {
     pub captured: Option<String>,
     /// 定義済みのマクロ（REPL では入力をまたいで使える）
     pub macros: Rc<crate::macros::MacroTable>,
+    /// 実行前に静的検査をするか（`--unchecked` で false）
+    pub static_check: bool,
 }
 
 /// インタプリタを捨てたら、グローバルと prelude の表を空にしてから回収する。
@@ -116,6 +118,7 @@ impl Interp {
             module: module.to_string(),
             captured: None,
             macros: crate::macros::MacroTable::new(),
+            static_check: true,
         };
         crate::builtins::install(&mut it);
         it
@@ -743,6 +746,7 @@ impl Interp {
             Stmt::Expr(e) => {
                 self.eval(e, env)?;
             }
+            Stmt::Unchecked { stmt, .. } => self.exec(stmt, env)?,
         }
         Ok(())
     }

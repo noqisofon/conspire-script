@@ -3,6 +3,7 @@
 //! ```sh
 //! conspire main.csp
 //! conspire --check=constable main.csp
+//! conspire --unchecked main.csp
 //! conspire --repl
 //! conspire interrogate C0001
 //! ```
@@ -13,6 +14,7 @@ use std::io::{BufRead, Write};
 const USAGE: &str = "使い方:
   conspire <file.csp>                    実行する
   conspire --check=constable <file.csp>  巡査に詳しく事情を聞く
+  conspire --unchecked <file.csp>        実行前の静的検査を飛ばす（実行時の検査は残る）
   conspire --repl                        対話モード
   conspire interrogate <C0001>           エラー番号の説明";
 
@@ -36,12 +38,14 @@ fn real_main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut constable = false;
     let mut repl = false;
+    let mut unchecked = false;
     let mut file = None;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         match a.as_str() {
             "--repl" => repl = true,
+            "--unchecked" => unchecked = true,
             "--check=constable" => constable = true,
             "--check=inspector" | "--check=profiler" => {
                 eprintln!("{} はまだ着任していません。", &a[8..]);
@@ -74,7 +78,7 @@ fn real_main() -> i32 {
     }
 
     if repl {
-        return run_repl(constable);
+        return run_repl(constable, unchecked);
     }
     let Some(path) = file else {
         eprintln!("{}", USAGE);
@@ -88,6 +92,7 @@ fn real_main() -> i32 {
         }
     };
     let mut it = Interp::new(&path);
+    it.static_check = !unchecked;
     match run_source(&mut it, &src) {
         Ok(()) => 0,
         Err(d) => {
@@ -128,9 +133,10 @@ fn depth(src: &str) -> i32 {
     d
 }
 
-fn run_repl(constable: bool) -> i32 {
+fn run_repl(constable: bool, unchecked: bool) -> i32 {
     println!("ConspireScript M0 — 陰謀の相談はこちら（終了は Ctrl-D）");
     let mut it = Interp::new("repl");
+    it.static_check = !unchecked;
     let stdin = std::io::stdin();
     let mut buf = String::new();
     loop {

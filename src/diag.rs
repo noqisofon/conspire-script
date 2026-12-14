@@ -21,6 +21,10 @@ pub enum Code {
     NullishCoalescing,
     ImmutableRecord,
     Class,
+    MaybeVoid,
+    TypeMismatch,
+    NoMethod,
+    Arity,
 }
 
 impl Code {
@@ -40,6 +44,10 @@ impl Code {
             Code::NullishCoalescing => "C0011",
             Code::ImmutableRecord => "C0012",
             Code::Class => "C0013",
+            Code::MaybeVoid => "C0014",
+            Code::TypeMismatch => "C0015",
+            Code::NoMethod => "C0016",
+            Code::Arity => "C0017",
             Code::Runtime => "C1000",
         }
     }
@@ -59,6 +67,10 @@ impl Code {
             Code::NullishCoalescing,
             Code::ImmutableRecord,
             Code::Class,
+            Code::MaybeVoid,
+            Code::TypeMismatch,
+            Code::NoMethod,
+            Code::Arity,
         ]
     }
 
@@ -82,6 +94,10 @@ impl Code {
             Code::NullishCoalescing => "`??` is not supported. Use `x.orElse(default)`.",
             Code::ImmutableRecord => "records are immutable. Use `{} with { field: value }`.",
             Code::Class => "`class` comes from corpse. Add `import corpse;`, or use `record` and `method`.",
+            Code::MaybeVoid => "`{}` may be void here. Check it with `is` first.",
+            Code::TypeMismatch => "`{}` should be {}, but it is {}.",
+            Code::NoMethod => "no method accepts `{}`.",
+            Code::Arity => "`{}` takes {} argument(s), but {} were given.",
             Code::Syntax | Code::Runtime => "{}",
         }
     }
@@ -124,6 +140,16 @@ impl Code {
             Code::Class => {
                 "`class` は言語の中核ではなく、OOP ライブラリ corpse のマクロです。\n使うときはファイルの先頭で `import corpse;` してください。\ncorpse の `class` は `record` と `method` に展開されるので、直接そう書いてもかまいません。"
             }
+            Code::MaybeVoid => {
+                "`{}` は void かもしれません。\n`else` のない `if` や `T | void` の値は、使う前に `is` で確かめてください。\n  if x is void { ... } else { x.length }\n  if x is string s { s.length }\n  x.orElse('なし')\n実行してみないと分からない場合は、`@unchecked(\"理由\")` を付けると実行時の検査に任せられます。"
+            }
+            Code::TypeMismatch => {
+                "`{}` は {} と宣言されていますが、ここでは {} です。\n型注釈は実行時にも確かめられるので、このままでは実行中に止まります。"
+            }
+            Code::NoMethod => {
+                "`{}` を受け取るメソッドがありません。\n`x.f(a)` は `f(x, a)` の書き換えで、どのメソッドに飛ぶかは引数の型で決まります。\n足りなければ `method` を足してください。\n型は `conspire interrogate` や `f.HOW` で確かめられます。"
+            }
+            Code::Arity => "`{}` は引数を {} 個取りますが、{} 個渡されています。",
             Code::Syntax | Code::Runtime => "{}",
         }
     }
