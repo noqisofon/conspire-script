@@ -4,13 +4,13 @@
 // レコードと総称関数（record と method）に展開される。
 //
 //   class Piyo extends Bird {
-//     name: string;
+//     name: String;
 //     speak(self) { 'ぴよ！' }
 //   }
 //
 //   ↓
 //
-//   record Piyo : Bird { name: string }
+//   record Piyo : Bird { name: String }
 //   method speak(self: Piyo) { 'ぴよ！' }
 //
 // - フィールドを先に、メソッドを後に書く

@@ -94,6 +94,18 @@ fn ends_with_block(e: &Expr) -> bool {
     )
 }
 
+/// 型の小文字の別名（`string` / `integer` / `boolean` / `float` の4つだけ）を正式名に直す。
+/// 型の位置では読んだ時点で正式名にするので、エラー表示や静的検査には正式名しか出ない。
+pub fn canonical_type_name(name: String) -> String {
+    match name.as_str() {
+        "string" => "String".into(),
+        "integer" => "Integer".into(),
+        "boolean" => "Boolean".into(),
+        "float" => "Float".into(),
+        _ => name,
+    }
+}
+
 fn capitalized(s: &str) -> bool {
     s.chars().next().map_or(false, |c| c.is_uppercase())
 }
@@ -626,7 +638,7 @@ impl Parser {
         if self.eat(&Tok::Void) {
             return Ok(TypeExpr::Void);
         }
-        let name = self.ident("型の名前")?;
+        let name = canonical_type_name(self.ident("型の名前")?);
         if name == "_" {
             return Ok(TypeExpr::Any);
         }
@@ -646,7 +658,7 @@ impl Parser {
 
     // -------------------------------------------------------------- patterns
 
-    /// `is` の直後。素の名前は型として読む（`is string s`、`is Piyo`）。
+    /// `is` の直後。素の名前は型として読む（`is String s`、`is Piyo`）。
     fn pattern_top(&mut self) -> PResult<Pattern> {
         match self.peek().clone() {
             Tok::Ident(name) if name != "_" => {

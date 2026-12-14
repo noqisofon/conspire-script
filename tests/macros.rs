@@ -215,10 +215,10 @@ fn corpse_class_expands_to_record_and_methods() {
         import corpse;
         record Bird { wings: Integer }
         class Piyo extends Bird {
-          name: string;
+          name: String;
           size: Integer;
           speak(self) { 'ぴよ！' + self.name }
-          feed(self, food: string) { self.name + ' は ' + food + ' を食べた' }
+          feed(self, food: String) { self.name + ' は ' + food + ' を食べた' }
         }
         let p = Piyo { wings: 2, name: 'ぴーちゃん', size: 1 };
         console.log(p.speak());
@@ -238,7 +238,7 @@ fn corpse_classes_are_records_and_generic_functions() {
     let src = "
         import corpse;
         class Wall { }
-        class Piyo { name: string; }
+        class Piyo { name: String; }
         method collide(a: Piyo, b: Wall) { a.name + 'がぶつかった' }
         method collide :before (a: Piyo, b: _) { console.log('ぶつかる…'); }
         let p = Piyo.new('ぴよ');
