@@ -485,7 +485,9 @@ fn lowercase_type_aliases() {
 #[test]
 fn builtin_type_names_are_reserved_for_types() {
     // 正式名も小文字の別名も、レコード名（corpse の class も）には使えない
-    for name in ["String", "Integer", "Boolean", "Float", "string", "integer", "boolean", "float"] {
+    for name in [
+        "String", "Integer", "Boolean", "Float", "string", "integer", "boolean", "float",
+    ] {
         fails_with(&format!("record {name} {{ a: Integer }}"), Code::Syntax);
         fails_with(&format!("import corpse;\nclass {name} {{ a: Integer; }}"), Code::Syntax);
     }
@@ -520,7 +522,10 @@ fn variables_may_share_a_reserved_type_name() {
 fn unknown_type_suggests_case_variant() {
     // 小文字の別名は4つだけ。`number` は無いので、大文字・小文字だけ違う型を候補に出す
     let e = runtime_error("let n: number = 1;");
-    assert!(e.contains("`number` という型はありません。`Number` を意図していましたか？"), "{e}");
+    assert!(
+        e.contains("`number` という型はありません。`Number` を意図していましたか？"),
+        "{e}"
+    );
     let e = runtime_error("if 1 is number { 1 }");
     assert!(e.contains("`Number` を意図していましたか？"), "{e}");
     let e = runtime_error("record Piyo { a: Integer }\nlet p: piyo = 1;");
@@ -528,4 +533,37 @@ fn unknown_type_suggests_case_variant() {
     // 綴りが違うものは候補を出さない
     let e = runtime_error("let n: Str = 1;");
     assert!(e.contains("`Str` という型はありません") && !e.contains("意図"), "{e}");
+}
+
+// ---------------------------------------------------------------- return（2026-12-14）
+
+#[test]
+fn return_leaves_the_innermost_function() {
+    // for の中からでも関数ごと抜ける
+    assert_eq!(
+        run("function f(xs) { for x in xs { if x > 2 { return x; } } 0 - 1 } console.log(f([1, 2, 3, 4]), f([1]));"),
+        "3 -1\n"
+    );
+    // ラムダの return はラムダから抜ける（map は続く）
+    assert_eq!(
+        run("console.log([1, 2, 3].map(x => { if x > 1 { return 0; } x }));"),
+        "[1, 0, 0]\n"
+    );
+    // メソッド、:around、:before
+    assert_eq!(
+        run("generic g(x);
+            method g(x: Integer) { return x + 1; }
+            method g :around (x: Integer) { let r = callNextMethod(); return r * 10; }
+            method g :before (x: Integer) { if x > 0 { return 5; } console.log('b'); }
+            console.log(g(1), g(0));"),
+        "b\n20 10\n"
+    );
+}
+
+#[test]
+fn return_keeps_tail_calls() {
+    assert_eq!(
+        run("function f(n) { if zero?(n) { return 'done'; } return f(n - 1); } console.log(f(1000000));"),
+        "done\n"
+    );
 }

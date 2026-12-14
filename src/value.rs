@@ -18,6 +18,8 @@ pub type Env = Gc<Scope>;
 pub struct Binding {
     pub value: Value,
     pub mutable: bool,
+    /// `let! x: T` の注釈。代入のたびに確かめる（`let` は再代入できないので持たない）
+    pub ty: Option<Rc<crate::ast::TypeExpr>>,
 }
 
 /// スコープは変数と関数の二本立て（Lisp-2 の折衷案）。
@@ -65,9 +67,32 @@ impl Scope {
         self.parent.as_ref().and_then(|p| p.lookup_func(name))
     }
     pub fn define(&self, name: &str, value: Value, mutable: bool) {
-        self.vars
-            .borrow_mut()
-            .insert(name.to_string(), Binding { value, mutable });
+        self.vars.borrow_mut().insert(
+            name.to_string(),
+            Binding {
+                value,
+                mutable,
+                ty: None,
+            },
+        );
+    }
+    /// 注釈つきの `let!`
+    pub fn define_typed(&self, name: &str, value: Value, ty: Rc<crate::ast::TypeExpr>) {
+        self.vars.borrow_mut().insert(
+            name.to_string(),
+            Binding {
+                value,
+                mutable: true,
+                ty: Some(ty),
+            },
+        );
+    }
+    /// 一番近い変数 `name` の `let!` の注釈
+    pub fn var_type(&self, name: &str) -> Option<Rc<crate::ast::TypeExpr>> {
+        if let Some(b) = self.vars.borrow().get(name) {
+            return b.ty.clone();
+        }
+        self.parent.as_ref().and_then(|p| p.var_type(name))
     }
     pub fn define_func(&self, name: &str, value: Value) {
         self.funcs.borrow_mut().insert(name.to_string(), value);

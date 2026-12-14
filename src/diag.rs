@@ -30,6 +30,7 @@ pub enum Code {
     UnknownField,
     MissingField,
     FieldTypeMismatch,
+    ReturnOutside,
 }
 
 impl Code {
@@ -58,6 +59,7 @@ impl Code {
             Code::UnknownField => "C0020",
             Code::MissingField => "C0021",
             Code::FieldTypeMismatch => "C0022",
+            Code::ReturnOutside => "C0023",
             Code::Runtime => "C1000",
         }
     }
@@ -86,6 +88,7 @@ impl Code {
             Code::UnknownField,
             Code::MissingField,
             Code::FieldTypeMismatch,
+            Code::ReturnOutside,
         ]
     }
 
@@ -117,6 +120,7 @@ impl Code {
             Code::UnknownField => "`{}` has no field `{}`.",
             Code::MissingField => "`{}` is missing field(s) {}.",
             Code::FieldTypeMismatch => "`{}` should be {}, but it is {}.",
+            Code::ReturnOutside => "`return` can only be used inside a function, method or lambda.",
             Code::Syntax | Code::Runtime | Code::Module => "{}",
         }
     }
@@ -177,6 +181,9 @@ impl Code {
             }
             Code::FieldTypeMismatch => {
                 "フィールド `{}` は {} と宣言されていますが、ここでは {} です。\nレコードのフィールドの型注釈は、今は実行時には確かめていません。このまま進むと、注釈と違う値がレコードに入ります。"
+            }
+            Code::ReturnOutside => {
+                "`return` は function / method / ラムダの中でだけ使えます。\n`return` は一番内側の関数から抜けます（`for` や `while` の中で書いても、その関数ごと抜けます）。\nファイルの一番外側やブロックの値を途中で決めたいときは、`if` の値を使ってください。\n  let x = if c { 1 } else { 2 };"
             }
             Code::MissingField => {
                 "`{}` を作るにはフィールド {} も必要です。\nレコードリテラル `T { ... }` では、`?` の付いていないフィールドにはすべて値を書きます（`?` 付きは省略すると void）。"

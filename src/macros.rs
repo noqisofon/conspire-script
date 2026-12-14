@@ -786,5 +786,10 @@ fn walk_expr(e: &mut Expr, f: &mut impl FnMut(&mut String, Role)) {
             walk_expr(cond, f);
             walk_expr(body, f);
         }
+        ExprKind::Return(value) => {
+            if let Some(v) = value {
+                walk_expr(v, f);
+            }
+        }
     }
 }

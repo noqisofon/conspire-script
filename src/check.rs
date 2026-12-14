@@ -116,9 +116,12 @@ struct SMethod {
     ret: Option<Ty>,
 }
 
+#[derive(Clone)]
 struct Var {
     ty: Ty,
     mutable: bool,
+    /// `let!` の注釈の型（注釈がなければ `Any`）。代入やループで絞り込みを崩すときはここまで戻す
+    decl: Option<Ty>,
 }
 
 #[derive(Default)]
@@ -129,6 +132,9 @@ struct Frame {
     /// このブロックで（どこかで）`let` / `record` する名前。まだ束縛していなくても、
     /// 中の関数やラムダが後から呼ばれれば見えるので「定義されている」とみなす（未定義の名前の検査用）
     declared: HashSet<String>,
+    /// このフレームの中（と、その内側の順に実行される所）で代入した `let!` の名前。
+    /// フレームを抜けるときに、外側の絞り込みを代入後の型（か注釈の型）に直すのに使う
+    assigned: HashSet<String>,
 }
 
 /// レコードの型と、フィールドの（名前, 型）
@@ -154,6 +160,12 @@ pub struct Checker<'a> {
     is_subject: HashMap<*const Expr, Ty>,
     /// `@unchecked` の中（と、型だけ知りたいとき）にいる深さ
     quiet: usize,
+    /// function / method / ラムダの中にいる深さ（`return` が使えるか）
+    fn_depth: usize,
+    /// `error!` が組み込みのままか（そうなら呼び出しの後ろには進まない）
+    error_is_builtin: bool,
+    /// 関数やラムダの中から代入される `let!` の名前。いつ書き換わるか分からないので絞り込まない
+    closure_assigned: HashSet<String>,
     errors: Vec<Diagnostic>,
 }
 
@@ -166,6 +178,9 @@ pub fn check(it: &Interp, stmts: &[Stmt], tail: Option<&Expr>) -> Result<(), Dia
         fns: HashMap::new(),
         frames: vec![Frame::default()],
         quiet: 0,
+        fn_depth: 0,
+        error_is_builtin: true,
+        closure_assigned: HashSet::new(),
         void_pred_is_builtin: true,
         is_subject: HashMap::new(),
         errors: vec![],
@@ -202,6 +217,27 @@ impl<'a> Checker<'a> {
             }
         }
         self.void_pred_is_builtin = !methods.contains_key("void?") && !functions.contains_key("void?");
+        self.error_is_builtin = !methods.contains_key("error!")
+            && !functions.contains_key("error!")
+            && !generics.contains("error!")
+            && match self.it.globals.lookup_func("error!") {
+                // 組み込みのメソッドだけ（REPL の前の入力でメソッドを足していない）
+                Some(Value::Generic(g)) => g.methods.borrow().iter().all(|m| matches!(m.imp, Imp::Native(_))),
+                Some(Value::Native(..)) => true,
+                _ => false,
+            };
+        {
+            let mut v = ClosureAssigned {
+                out: &mut self.closure_assigned,
+                locals: vec![],
+            };
+            for s in stmts {
+                v.stmt(s);
+            }
+            if let Some(e) = tail {
+                v.expr(e);
+            }
+        }
         let names: Vec<String> = self.record_defs.keys().cloned().collect();
         for n in names {
             self.record(&n, &mut vec![]);
@@ -554,25 +590,118 @@ impl<'a> Checker<'a> {
     fn push(&mut self) {
         self.frames.push(Frame::default());
     }
-    fn pop(&mut self) {
-        self.frames.pop();
-    }
-    fn bind(&mut self, name: &str, ty: Ty, mutable: bool) {
-        self.frames
-            .last_mut()
-            .unwrap()
-            .vars
-            .insert(name.to_string(), Var { ty, mutable });
-    }
-
-    /// 変数を探す。Some((型, let! か))
-    fn lookup_var(&self, name: &str) -> Option<(Ty, bool)> {
-        for f in self.frames.iter().rev() {
-            if let Some(v) = f.vars.get(name) {
-                return Some((v.ty.clone(), v.mutable));
+    /// 一度だけ、順に実行されるフレーム（ブロック）を抜ける。中で代入した `let!` は、代入後の型のまま外へ持ち出す
+    fn pop_seq(&mut self) {
+        let f = self.frames.pop().unwrap();
+        for n in &f.assigned {
+            if f.declared.contains(n) {
+                continue;
+            }
+            if let Some(v) = f.vars.get(n) {
+                let ty = v.ty.clone();
+                self.reassigned(n, ty);
             }
         }
-        self.runtime_var(name)
+    }
+    /// 実行されないかもしれない・何度も実行されるフレーム（`&&` の右辺、ループ、関数）を抜ける。
+    /// 中で代入した `let!` は、外では注釈の型に戻す
+    fn pop(&mut self) {
+        let f = self.frames.pop().unwrap();
+        for n in &f.assigned {
+            if f.declared.contains(n) {
+                continue;
+            }
+            self.widen(n);
+        }
+    }
+    /// `let!` の `n` を注釈の型に戻す（外側の絞り込みを捨てる）
+    fn widen(&mut self, n: &str) {
+        if let Some(v) = self.var(n) {
+            if let Some(d) = v.decl.clone() {
+                self.reassigned(n, d);
+            }
+        }
+    }
+    /// `let!` の `n` が今のフレームで型 `ty` になった（代入やフレームを抜けた結果）
+    fn reassigned(&mut self, n: &str, ty: Ty) {
+        let Some(v) = self.var(n) else { return };
+        if !v.mutable {
+            return;
+        }
+        let ty = if self.closure_assigned.contains(n) {
+            v.decl.clone().unwrap_or(Ty::Any)
+        } else {
+            ty
+        };
+        let decl = v.decl.clone();
+        let f = self.frames.last_mut().unwrap();
+        f.vars.insert(
+            n.to_string(),
+            Var {
+                ty,
+                mutable: true,
+                decl,
+            },
+        );
+        f.assigned.insert(n.to_string());
+    }
+    /// プログラムの中の変数（REPL の前の入力や prelude は含めない）
+    fn var(&self, name: &str) -> Option<&Var> {
+        self.frames.iter().rev().find_map(|f| f.vars.get(name))
+    }
+    fn bind(&mut self, name: &str, ty: Ty, mutable: bool) {
+        self.frames.last_mut().unwrap().vars.insert(
+            name.to_string(),
+            Var {
+                ty,
+                mutable,
+                decl: if mutable { Some(Ty::Any) } else { None },
+            },
+        );
+    }
+    /// 絞り込みに使える変数なら、その今の型。`let` と引数、関数から代入されない `let!`
+    fn narrowable(&self, name: &str) -> Option<Ty> {
+        match self.var(name) {
+            Some(v) if !v.mutable => Some(v.ty.clone()),
+            Some(v) if !self.closure_assigned.contains(name) => Some(v.ty.clone()),
+            Some(_) => None,
+            None => match self.runtime_var(name) {
+                Some((t, false)) => Some(t),
+                _ => None,
+            },
+        }
+    }
+    /// function / method / ラムダの本体に入る。本体はいつ呼ばれるか分からないので、
+    /// 外の `let!` の絞り込みは注釈の型に戻しておく
+    fn enter_fn(&mut self) {
+        let mut outer: HashMap<String, Ty> = HashMap::new();
+        for f in &self.frames {
+            for (n, v) in &f.vars {
+                match (&v.decl, v.mutable) {
+                    (Some(d), true) => {
+                        outer.insert(n.clone(), d.clone());
+                    }
+                    _ => {
+                        outer.remove(n);
+                    }
+                }
+            }
+        }
+        self.frames.push(Frame::default());
+        self.fn_depth += 1;
+        for (n, d) in outer {
+            let v = Var {
+                ty: d.clone(),
+                mutable: true,
+                decl: Some(d),
+            };
+            self.frames.last_mut().unwrap().vars.insert(n, v);
+        }
+    }
+    fn exit_fn(&mut self) {
+        // 関数の中から外の let! への代入は closure_assigned に入っているので、外へ持ち出すものはない
+        self.frames.pop();
+        self.fn_depth -= 1;
     }
 
     fn runtime_var(&self, name: &str) -> Option<(Ty, bool)> {
@@ -640,26 +769,30 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
+        // 途中の文で必ず抜ける（`return`、`error!`）なら、このブロックは値を返さない
+        let mut diverges = false;
         for s in stmts {
-            self.stmt(s);
+            diverges |= self.stmt(s);
         }
         let t = match tail {
             Some(e) => self.expr(e),
             None => Ty::void(),
         };
         if new_frame {
-            self.pop();
+            self.pop_seq();
         }
-        t
+        if diverges { Ty::Union(vec![]) } else { t }
     }
 
-    fn stmt(&mut self, s: &Stmt) {
+    /// 文を検査する。必ずそこで抜ける（後ろに進まない）なら true
+    fn stmt(&mut self, s: &Stmt) -> bool {
         match s {
-            Stmt::Export { stmt, .. } => self.stmt(stmt),
+            Stmt::Export { stmt, .. } => return self.stmt(stmt),
             Stmt::Unchecked { stmt, .. } => {
                 self.quiet += 1;
-                self.stmt(stmt);
+                let d = self.stmt(stmt);
                 self.quiet -= 1;
+                return d;
             }
             Stmt::Let {
                 name,
@@ -677,38 +810,71 @@ impl<'a> Checker<'a> {
                 if let Some(d) = &declared {
                     self.check_fits(&vt, d, value, name);
                 }
-                // let! は後で何が入るか分からないので、型は付けない（実行時に任せる）
-                let t = if *mutable { Ty::Any } else { declared.unwrap_or(vt) };
-                self.bind(name, t, *mutable);
+                if *mutable {
+                    // let! は代入を追う。今の型は入れた値の型（注釈と合う所だけ）、崩すときは注釈の型に戻す。
+                    // 関数の中から代入されるものは、いつ変わるか分からないので注釈の型のまま
+                    let d = declared.unwrap_or(Ty::Any);
+                    let now = if self.closure_assigned.contains(name) || !self.fits(&vt, &d) {
+                        d.clone()
+                    } else {
+                        self.meet(&vt, &d)
+                    };
+                    self.frames.last_mut().unwrap().vars.insert(
+                        name.clone(),
+                        Var {
+                            ty: now,
+                            mutable: true,
+                            decl: Some(d),
+                        },
+                    );
+                } else {
+                    let t = declared.unwrap_or(vt.clone());
+                    self.bind(name, t, false);
+                }
+                return vt.is_never();
             }
             Stmt::Assign { name, value, line, col } => {
-                self.expr(value);
+                let vt = self.expr(value);
+                let mut found: Option<Var> = None;
                 for f in self.frames.iter().rev() {
                     if let Some(v) = f.vars.get(name) {
-                        if !v.mutable {
-                            let d = Diagnostic::new(Code::LetReassign, *line, *col, name.chars().count()).arg(name);
-                            self.report(d);
-                        }
-                        return;
+                        found = Some(v.clone());
+                        break;
                     }
                     if f.declared.contains(name) {
-                        return;
+                        return vt.is_never();
                     }
                 }
-                // 変数がどこにもない（関数ならそれは実行時に「関数なので代入できません」と教える）
-                if !self.visible(name) {
-                    self.undefined(name, *line, *col);
+                match found {
+                    Some(v) if !v.mutable => {
+                        let d = Diagnostic::new(Code::LetReassign, *line, *col, name.chars().count()).arg(name);
+                        self.report(d);
+                    }
+                    Some(v) => {
+                        let d = v.decl.clone().unwrap_or(Ty::Any);
+                        self.check_fits(&vt, &d, value, name);
+                        let now = if self.fits(&vt, &d) { self.meet(&vt, &d) } else { d };
+                        self.reassigned(name, now);
+                    }
+                    // 変数がどこにもない（関数ならそれは実行時に「関数なので代入できません」と教える）
+                    None => {
+                        if !self.visible(name) {
+                            self.undefined(name, *line, *col);
+                        }
+                    }
                 }
+                return vt.is_never();
             }
             Stmt::SetMember { recv, value, .. } => {
-                self.expr(recv);
-                self.expr(value);
+                let a = self.expr(recv);
+                let b = self.expr(value);
+                return a.is_never() || b.is_never();
             }
             Stmt::Function { params, body, line, .. } | Stmt::Method { params, body, line, .. } => {
                 for p in params {
                     self.check_type_names(&p.ty, *line, 0);
                 }
-                self.push();
+                self.enter_fn();
                 for p in params {
                     let t = self.type_expr(&p.ty);
                     self.bind(&p.name, t, false);
@@ -717,7 +883,7 @@ impl<'a> Checker<'a> {
                     self.bind("callNextMethod", Ty::Any, false);
                 }
                 self.expr(body);
-                self.pop();
+                self.exit_fn();
             }
             Stmt::Record {
                 name,
@@ -738,9 +904,16 @@ impl<'a> Checker<'a> {
                 self.bind(name, t, false);
             }
             Stmt::Generic { .. } | Stmt::Import { .. } => {}
-            Stmt::Expr(e) => {
-                self.expr(e);
-            }
+            Stmt::Expr(e) => return self.expr(e).is_never(),
+        }
+        false
+    }
+
+    /// vt のどの候補も d に収まるか
+    fn fits(&self, vt: &Ty, d: &Ty) -> bool {
+        match (vt, d) {
+            (_, Ty::Any) | (Ty::Any, _) => true,
+            (Ty::Union(atoms), _) => atoms.iter().all(|a| self.accepts(d, a)),
         }
     }
 
@@ -863,7 +1036,12 @@ impl<'a> Checker<'a> {
                             return Ty::Any;
                         }
                         let exprs: Vec<&Expr> = args.iter().collect();
-                        self.call(n, &exprs, &arg_tys, e)
+                        let t = self.call(n, &exprs, &arg_tys, e);
+                        // 組み込みの error! は戻ってこない
+                        if n == "error!" && self.error_is_builtin {
+                            return Ty::Union(vec![]);
+                        }
+                        t
                     }
                     _ => {
                         self.expr(callee);
@@ -909,62 +1087,136 @@ impl<'a> Checker<'a> {
                 self.pattern_exprs(pat);
                 Ty::one(Atom::Inst(self.it.types.boolean.clone()))
             }
-            ExprKind::If { cond, then, els } => {
-                let ct = self.expr(cond);
-                self.boolean(&ct, cond);
-                let (then_n, else_n) = self.cond_facts(cond);
-                let binds = self.cond_binds(cond);
-                self.push();
-                self.apply_facts(&then_n);
-                for (n, t) in binds {
-                    self.bind(&n, t, false);
-                }
-                let a = self.expr(then);
-                self.pop();
-                self.push();
-                self.apply_facts(&else_n);
-                let b = match els {
-                    Some(x) => self.expr(x),
-                    None => Ty::void(),
-                };
-                self.pop();
-                join(a, b)
-            }
+            ExprKind::If { cond, then, els } => self.if_expr(cond, then, els.as_deref()),
             ExprKind::Block(stmts, tail) => self.block(stmts, tail.as_deref(), true),
             ExprKind::Lambda { params, body } => {
                 for p in params {
                     self.check_type_names(&p.ty, e.line, e.col);
                 }
-                self.push();
+                self.enter_fn();
                 for p in params {
                     let t = self.type_expr(&p.ty);
                     self.bind(&p.name, t, false);
                 }
                 self.expr(body);
-                self.pop();
+                self.exit_fn();
                 Ty::one(Atom::Inst(self.it.types.function.clone()))
             }
             ExprKind::For { var, iter, body } => {
                 let t = self.expr(iter);
                 self.not_void(&t, iter);
+                // 本体は何度も回るので、本体で代入する let! は最初から注釈の型に戻す
                 self.push();
+                self.widen_assigned_in(body);
                 self.bind(var, Ty::Any, false);
                 self.expr(body);
                 self.pop();
                 Ty::void()
             }
             ExprKind::While { cond, body } => {
+                self.push();
+                self.widen_assigned_in(cond);
+                self.widen_assigned_in(body);
                 let t = self.expr(cond);
                 self.boolean(&t, cond);
-                // 本体は条件が成り立ったときだけ動く。絞るのは let と引数だけなので、本体の中の代入で崩れない
+                // 本体は条件が成り立ったときだけ動く
                 let (then_n, _) = self.cond_facts(cond);
                 self.push();
                 self.apply_facts(&then_n);
                 self.expr(body);
                 self.pop();
+                self.pop();
+                // 抜けた後は条件が成り立たない（`while x is void { x = ...; }` の後ろでは x は void でない）
+                let (_, else_n) = self.cond_facts(cond);
+                self.apply_facts(&else_n);
                 Ty::void()
             }
+            ExprKind::Return(value) => {
+                if let Some(v) = value {
+                    self.expr(v);
+                }
+                if self.fn_depth == 0 {
+                    let d = Diagnostic::new(Code::ReturnOutside, e.line, e.col, "return".len());
+                    self.report(d);
+                }
+                Ty::Union(vec![])
+            }
         }
+    }
+
+    /// `if`。式の検査から切り出してある（`expr` のスタックを小さく保つため。検査は深く再帰する）
+    #[inline(never)]
+    fn if_expr(&mut self, cond: &Expr, then: &Expr, els: Option<&Expr>) -> Ty {
+        let ct = self.expr(cond);
+        self.boolean(&ct, cond);
+        let (then_n, else_n) = self.cond_facts(cond);
+        let binds = self.cond_binds(cond);
+        let bound: HashSet<String> = binds.iter().map(|(n, _)| n.clone()).collect();
+        // 後ろで型を決め直す名前：条件で絞った変数と、どちらかの枝で代入した let!
+        let mut names: Vec<String> = then_n.iter().chain(else_n.iter()).map(|(n, _)| n.clone()).collect();
+
+        self.push();
+        self.apply_facts(&then_n);
+        for (n, t) in binds {
+            self.bind(&n, t, false);
+        }
+        let a = self.expr(then);
+        let then_frame = self.frames.pop().unwrap();
+
+        self.push();
+        self.apply_facts(&else_n);
+        let b = match els {
+            Some(x) => self.expr(x),
+            None => Ty::void(),
+        };
+        let else_frame = self.frames.pop().unwrap();
+
+        for f in [&then_frame, &else_frame] {
+            names.extend(f.assigned.iter().filter(|n| !f.declared.contains(*n)).cloned());
+        }
+        names.sort();
+        names.dedup();
+        // 抜けずに `if` の後ろへ進む枝だけを合わせる（`if x is void { return ...; }` の後ろでは x は void でない）
+        let mut live: Vec<&Frame> = vec![];
+        if !a.is_never() {
+            live.push(&then_frame);
+        }
+        if !b.is_never() {
+            live.push(&else_frame);
+        }
+        if !live.is_empty() {
+            for n in names {
+                if bound.contains(&n) {
+                    continue;
+                }
+                let Some(v) = self.var(&n).cloned() else {
+                    // REPL の前の入力などの変数は、抜ける枝があるときだけ絞る
+                    if live.len() == 1 {
+                        if let Some(t) = live[0].vars.get(&n) {
+                            if !t.mutable {
+                                self.bind(&n, t.ty.clone(), false);
+                            }
+                        }
+                    }
+                    continue;
+                };
+                let mut t: Option<Ty> = None;
+                for f in &live {
+                    let ft = f.vars.get(&n).map(|x| x.ty.clone()).unwrap_or_else(|| v.ty.clone());
+                    t = Some(match t {
+                        None => ft,
+                        Some(prev) => join(prev, ft),
+                    });
+                }
+                let t = t.unwrap();
+                if v.mutable {
+                    self.reassigned(&n, t);
+                } else {
+                    self.bind(&n, t, false);
+                }
+            }
+        }
+        join(a, b)
     }
 
     fn pattern_exprs(&mut self, p: &Pattern) {
@@ -1386,7 +1638,7 @@ impl<'a> Checker<'a> {
                 let ExprKind::Ident(n) = &expr.kind else {
                     return (vec![], vec![]);
                 };
-                let Some((t, false)) = self.lookup_var(n) else {
+                let Some(t) = self.narrowable(n) else {
                     return (vec![], vec![]);
                 };
                 match pat {
@@ -1446,8 +1698,8 @@ impl<'a> Checker<'a> {
         if !self.void_pred_is_builtin {
             return (vec![], vec![]);
         }
-        match self.lookup_var(n) {
-            Some((t, false)) => (
+        match self.narrowable(n) {
+            Some(t) => (
                 vec![(n.to_string(), Ty::void())],
                 vec![(n.to_string(), self.minus(&t, &Ty::void()))],
             ),
@@ -1536,7 +1788,29 @@ impl<'a> Checker<'a> {
 
     fn apply_facts(&mut self, facts: &[(String, Ty)]) {
         for (n, t) in facts {
-            self.bind(n, t.clone(), false);
+            match self.var(n).cloned() {
+                // let! は絞っても let! のまま（代入できる・崩すときの型を持つ）
+                Some(v) if v.mutable => {
+                    self.frames.last_mut().unwrap().vars.insert(
+                        n.clone(),
+                        Var {
+                            ty: t.clone(),
+                            mutable: true,
+                            decl: v.decl,
+                        },
+                    );
+                }
+                _ => self.bind(n, t.clone(), false),
+            }
+        }
+    }
+
+    /// 式の中で代入する let! を、今のフレームで注釈の型に戻す（ループの本体用）
+    fn widen_assigned_in(&mut self, e: &Expr) {
+        let mut names = HashSet::new();
+        assigned_names(e, &mut names);
+        for n in names {
+            self.widen(&n);
         }
     }
 
@@ -1871,5 +2145,92 @@ fn walk_children<'a>(e: &'a Expr, f: &mut dyn FnMut(Child<'a>)) {
             f(E(cond));
             f(E(body));
         }
+        ExprKind::Return(value) => {
+            if let Some(v) = value {
+                f(E(v));
+            }
+        }
+    }
+}
+
+/// 式の中（入れ子の関数も含む）で代入される名前
+fn assigned_names(e: &Expr, out: &mut HashSet<String>) {
+    fn stmt(s: &Stmt, out: &mut HashSet<String>) {
+        match s {
+            Stmt::Unchecked { stmt: x, .. } | Stmt::Export { stmt: x, .. } => stmt(x, out),
+            Stmt::Assign { name, value, .. } => {
+                out.insert(name.clone());
+                assigned_names(value, out);
+            }
+            Stmt::Let { value, .. } => assigned_names(value, out),
+            Stmt::SetMember { recv, value, .. } => {
+                assigned_names(recv, out);
+                assigned_names(value, out);
+            }
+            Stmt::Function { body, .. } | Stmt::Method { body, .. } => assigned_names(body, out),
+            Stmt::Expr(x) => assigned_names(x, out),
+            Stmt::Generic { .. } | Stmt::Import { .. } | Stmt::Record { .. } => {}
+        }
+    }
+    walk_children(e, &mut |c| match c {
+        Child::S(s) => stmt(s, out),
+        Child::E(x) => assigned_names(x, out),
+    });
+}
+
+/// 関数（function / method / ラムダ）の中から、その関数の外の `let!` に代入している名前を集める。
+/// 名前だけで見るので、同じ名前の別の変数も巻き込む（絞り込まない側に倒れる）
+struct ClosureAssigned<'c> {
+    out: &'c mut HashSet<String>,
+    /// 関数ごとの、その関数の中で `let!` した名前（一番外側は関数ではないので積まない）
+    locals: Vec<HashSet<String>>,
+}
+
+impl ClosureAssigned<'_> {
+    fn stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Unchecked { stmt, .. } | Stmt::Export { stmt, .. } => self.stmt(stmt),
+            Stmt::Let {
+                name, mutable, value, ..
+            } => {
+                self.expr(value);
+                if *mutable {
+                    if let Some(top) = self.locals.last_mut() {
+                        top.insert(name.clone());
+                    }
+                }
+            }
+            Stmt::Assign { name, value, .. } => {
+                self.expr(value);
+                if let Some(top) = self.locals.last() {
+                    if !top.contains(name) {
+                        self.out.insert(name.clone());
+                    }
+                }
+            }
+            Stmt::SetMember { recv, value, .. } => {
+                self.expr(recv);
+                self.expr(value);
+            }
+            Stmt::Function { body, .. } | Stmt::Method { body, .. } => {
+                self.locals.push(HashSet::new());
+                self.expr(body);
+                self.locals.pop();
+            }
+            Stmt::Expr(e) => self.expr(e),
+            Stmt::Generic { .. } | Stmt::Import { .. } | Stmt::Record { .. } => {}
+        }
+    }
+    fn expr(&mut self, e: &Expr) {
+        if let ExprKind::Lambda { body, .. } = &e.kind {
+            self.locals.push(HashSet::new());
+            self.expr(body);
+            self.locals.pop();
+            return;
+        }
+        walk_children(e, &mut |c| match c {
+            Child::S(s) => self.stmt(s),
+            Child::E(x) => self.expr(x),
+        });
     }
 }

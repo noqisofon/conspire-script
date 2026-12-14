@@ -703,3 +703,173 @@ fn constable_explains_optional_and_field_types() {
     let s = e.render_constable("test.csp", "");
     assert!(s.contains("実行時には確かめていません"), "{s}");
 }
+
+// ---------------------------------------------------------------- 早期リターンと let! の絞り込み（2026-12-14）
+
+#[test]
+fn early_return_narrows_the_rest_of_the_block() {
+    let src = "function f(s: String) {
+          let i = s.indexOf('x');
+          if i is void { return 0 - 1; }
+          i + 1
+        }
+        console.log(f('ax'), f('b'));";
+    assert_eq!(run(src), "2 -1\n");
+    // 抜けない if の後ろでは絞らない
+    rejects(
+        "function f(s: String) { let i = s.indexOf('x'); if i is void { 0 } i + 1 }",
+        Code::MaybeVoid,
+    );
+    // `return;` も抜ける（値は void）
+    assert_eq!(
+        run("function f(s: String) { let i = s.indexOf('x'); if i is void { return; } i + 1 } console.log(f('b'));"),
+        "void\n"
+    );
+}
+
+#[test]
+fn early_return_with_or_and_else() {
+    let src = "function f(s: String) {
+          let a = s.indexOf('x');
+          let b = s.indexOf('y');
+          if a is void || b is void { return 0 - 1; }
+          a + b
+        }
+        console.log(f('xy'), f('x'));";
+    assert_eq!(run(src), "1 -1\n");
+    // else の側で抜けると、後ろは then の型
+    let src = "function f(s: String) {
+          let i = s.indexOf('x');
+          if i is Integer { console.log('ある'); } else { return 0; }
+          i + 1
+        }
+        console.log(f('x'));";
+    assert_eq!(run(src), "ある\n1\n");
+    // if の値の中で抜ける
+    let src = "function f(s: String) {
+          let n = if s.indexOf('x') is Integer i { i } else { return 0; };
+          n + 1
+        }
+        console.log(f('ax'), f('b'));";
+    assert_eq!(run(src), "2 0\n");
+}
+
+#[test]
+fn error_bang_does_not_come_back() {
+    let src = format!("{MAYBE}if hoge is void {{ error!('なし') }}\nhoge.length;");
+    assert_eq!(runtime_error(&src), "なし");
+    // 利用者が error! を自分で書いたら、戻ってくるかもしれない
+    rejects(
+        "function error!(m) { console.log(m) }
+        let a = 1; let hoge: String | void = if eq?(a, 2) { 'ほげ' };
+        if hoge is void { error!('なし') }
+        hoge.length;",
+        Code::MaybeVoid,
+    );
+}
+
+#[test]
+fn return_outside_a_function_is_rejected() {
+    rejects("return 1;", Code::ReturnOutside);
+    rejects("let x = { return 1; };", Code::ReturnOutside);
+    // --unchecked でも実行時に同じ番号で止まる
+    let e = conspire::run_capture_with("console.log(1); return 1; console.log(2);", false).unwrap_err();
+    assert_eq!(e.code, Code::ReturnOutside);
+    // 関数・メソッド・ラムダの中なら書ける
+    run("function f() { return 1; } method m(x: Integer) { return x; } let g = () => { return 1; }; f() + m(1) + g();");
+}
+
+#[test]
+fn let_bang_is_typed_by_its_annotation_and_assignments() {
+    rejects("let! s: String | void = void; s.length;", Code::MaybeVoid);
+    rejects("let! s: String | void = 'a'; s = void; s.length;", Code::MaybeVoid);
+    assert_eq!(
+        run("let! s: String | void = void; s = 'abc'; console.log(s.length);"),
+        "3\n"
+    );
+    // 注釈のない let! も、代入された値の型を追う
+    rejects("let! s = 'abc'; s = void; s.length;", Code::MaybeVoid);
+    assert_eq!(run("let! s = void; s = 'abc'; console.log(s.length);"), "3\n");
+    // 注釈と合わない代入
+    let msg = rejects("let! n: Integer = 0; n = 'a';", Code::TypeMismatch);
+    assert!(msg.contains("`n` should be Integer, but it is String"), "{msg}");
+}
+
+#[test]
+fn let_bang_assignment_is_checked_at_runtime() {
+    let e = conspire::run_capture_with("let! n: Integer = 0; n = 'a';", false).unwrap_err();
+    assert_eq!(e.code, Code::Runtime);
+    assert!(
+        e.args[0].contains("Integer のはずですが、String を代入しようとしました"),
+        "{}",
+        e.args[0]
+    );
+    assert_eq!(
+        conspire::run_capture_with("let! n: Integer | void = 0; n = void; console.log(n);", false).unwrap(),
+        "void\n"
+    );
+}
+
+#[test]
+fn let_bang_narrows_with_is() {
+    let pre = "let! s: String | void = void;\n";
+    assert_eq!(
+        run(&format!(
+            "{pre}if s is void {{ 0 }} else {{ s.length }}; console.log('ok');"
+        )),
+        "ok\n"
+    );
+    // 枝で代入しても、合わせた型で後ろへ進む
+    assert_eq!(
+        run(&format!("{pre}if s is void {{ s = 'x'; }}\nconsole.log(s.length);")),
+        "1\n"
+    );
+    rejects(
+        &format!("{pre}if s is void {{ s = 'x'; }} else {{ s = void; }}\ns.length;"),
+        Code::MaybeVoid,
+    );
+    // while を抜けた後は条件が成り立たない
+    assert_eq!(
+        run(&format!("{pre}while s is void {{ s = 'yy'; }}\nconsole.log(s.length);")),
+        "2\n"
+    );
+    // 早期リターンも効く
+    assert_eq!(
+        run(
+            "function f(x: String) { let! s: Integer | void = x.indexOf('a'); if s is void { return 0; } s + 1 } console.log(f('ba'));"
+        ),
+        "2\n"
+    );
+    // ブロックの中の代入は外にも効く
+    rejects("let! s: String | void = 'a'; { s = void; } s.length;", Code::MaybeVoid);
+}
+
+#[test]
+fn let_bang_narrowing_is_undone_where_it_can_change() {
+    // ループの本体で代入するものは、本体の頭では注釈の型（2 周目は void かもしれない）
+    rejects(
+        "let! s: String | void = 'a';
+        if s is String { for i in [1, 2] { s.length; s = void; } }",
+        Code::MaybeVoid,
+    );
+    // 関数やラムダから代入されるものは絞らない（いつ書き換わるか分からない）
+    rejects(
+        "let! s: String | void = 'a';
+        let clear = () => { s = void; };
+        if s is void { 0 } else { clear(); s.length };",
+        Code::MaybeVoid,
+    );
+    // 関数の本体は後で呼ばれるので、外の絞り込みは持ち込まない
+    rejects(
+        "let! s: String | void = 'a';
+        let len = () => s.length;",
+        Code::MaybeVoid,
+    );
+    // && の右辺の代入は、後ろでは注釈の型に戻る
+    rejects(
+        "let! s: String | void = 'a';
+        let c = 1 > 2 && { s = void; true };
+        s.length;",
+        Code::MaybeVoid,
+    );
+}

@@ -126,6 +126,8 @@ pub enum ExprKind {
         cond: Box<Expr>,
         body: Box<Expr>,
     },
+    /// `return 式` / `return`（値は void）。一番内側の function / method / ラムダから抜ける
+    Return(Option<Box<Expr>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
