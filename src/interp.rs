@@ -222,8 +222,34 @@ impl Interp {
         match env.lookup(name) {
             Some(Value::Type(t)) => Ok(t),
             Some(_) => Err(Diagnostic::runtime(format!("`{}` は型ではありません", name), line)),
-            None => Err(Diagnostic::runtime(format!("`{}` という型はありません", name), line)),
+            None => {
+                let mut msg = format!("`{}` という型はありません", name);
+                if let Some(c) = self.case_insensitive_type(name, env) {
+                    msg.push_str(&format!("。`{}` を意図していましたか？", c));
+                }
+                Err(Diagnostic::runtime(msg, line))
+            }
         }
+    }
+
+    /// 大文字・小文字だけ違う型の名前（`number` → `Number`、`piyo` → `Piyo`）を探す
+    fn case_insensitive_type(&self, name: &str, env: &Env) -> Option<String> {
+        let mut cs = name.chars();
+        let first = cs.next()?;
+        let rest: String = cs.collect();
+        let cands = [
+            first.to_uppercase().collect::<String>() + &rest,
+            first.to_lowercase().collect::<String>() + &rest,
+        ];
+        cands.into_iter().filter(|c| c != name).find_map(|c| {
+            if self.types.reserved(&c).is_some() {
+                return Some(c);
+            }
+            match env.lookup(&c) {
+                Some(Value::Type(t)) => Some(t.name.clone()),
+                _ => None,
+            }
+        })
     }
 
     fn spec_of(&self, ty: &TypeExpr, env: &Env, line: u32) -> R<Spec> {

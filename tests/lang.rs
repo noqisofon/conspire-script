@@ -515,3 +515,17 @@ fn variables_may_share_a_reserved_type_name() {
     let e = runtime_error("let Boolean = 1; function k() { let b: Boolean = 'x'; b } k();");
     assert!(e.contains("Boolean"), "{e}");
 }
+
+#[test]
+fn unknown_type_suggests_case_variant() {
+    // 小文字の別名は4つだけ。`number` は無いので、大文字・小文字だけ違う型を候補に出す
+    let e = runtime_error("let n: number = 1;");
+    assert!(e.contains("`number` という型はありません。`Number` を意図していましたか？"), "{e}");
+    let e = runtime_error("if 1 is number { 1 }");
+    assert!(e.contains("`Number` を意図していましたか？"), "{e}");
+    let e = runtime_error("record Piyo { a: Integer }\nlet p: piyo = 1;");
+    assert!(e.contains("`Piyo` を意図していましたか？"), "{e}");
+    // 綴りが違うものは候補を出さない
+    let e = runtime_error("let n: Str = 1;");
+    assert!(e.contains("`Str` という型はありません") && !e.contains("意図"), "{e}");
+}
