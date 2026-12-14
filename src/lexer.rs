@@ -311,14 +311,7 @@ impl<'a> Lexer<'a> {
         }
         let len = s.chars().count();
         let tok = match s.as_str() {
-            "let" => {
-                if self.peek() == Some('!') {
-                    self.bump();
-                    Tok::LetBang
-                } else {
-                    Tok::Let
-                }
-            }
+            "let" => Tok::Let,
             "let!" => Tok::LetBang,
             // 構想メモの例に `const` があるので、`let` の別名として受け付ける
             "const" => Tok::Let,
@@ -359,23 +352,23 @@ impl<'a> Lexer<'a> {
                 self.bump();
             } else if c == '_' {
                 self.bump();
-            } else if c == '.' && !is_float && self.peek_at(1).map_or(false, |d| d.is_ascii_digit()) {
+            } else if c == '.' && !is_float && self.peek_at(1).is_some_and(|d| d.is_ascii_digit()) {
                 is_float = true;
                 s.push(c);
                 self.bump();
             } else if (c == 'e' || c == 'E')
-                && (self.peek_at(1).map_or(false, |d| d.is_ascii_digit())
+                && (self.peek_at(1).is_some_and(|d| d.is_ascii_digit())
                     || (matches!(self.peek_at(1), Some('+') | Some('-'))
-                        && self.peek_at(2).map_or(false, |d| d.is_ascii_digit())))
+                        && self.peek_at(2).is_some_and(|d| d.is_ascii_digit())))
             {
                 is_float = true;
                 s.push(c);
                 self.bump();
-                if let Some(sign) = self.peek() {
-                    if sign == '+' || sign == '-' {
-                        s.push(sign);
-                        self.bump();
-                    }
+                if let Some(sign) = self.peek()
+                    && (sign == '+' || sign == '-')
+                {
+                    s.push(sign);
+                    self.bump();
                 }
             } else {
                 break;

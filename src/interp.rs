@@ -267,11 +267,21 @@ impl Interp {
         })
     }
 
+    fn inst_spec(&self, t: Rc<TypeInfo>) -> Spec {
+        if Rc::ptr_eq(&t, &self.types.any) {
+            Spec::Any
+        } else if Rc::ptr_eq(&t, &self.types.void) {
+            Spec::Void
+        } else {
+            Spec::Instance(t)
+        }
+    }
+
     fn spec_of(&self, ty: &TypeExpr, env: &Env, line: u32) -> R<Spec> {
         Ok(match ty {
             TypeExpr::Any => Spec::Any,
             TypeExpr::Void => Spec::Void,
-            TypeExpr::Named(n) => Spec::Instance(self.resolve_type(n, env, line)?),
+            TypeExpr::Named(n) => self.inst_spec(self.resolve_type(n, env, line)?),
             TypeExpr::Apply(n, args) if n == "Type" => match args.as_slice() {
                 [TypeExpr::Named(inner)] => Spec::TypeOf(self.resolve_type(inner, env, line)?),
                 _ => {
@@ -281,7 +291,7 @@ impl Interp {
                     ));
                 }
             },
-            TypeExpr::Apply(n, _) => Spec::Instance(self.resolve_type(n, env, line)?),
+            TypeExpr::Apply(n, _) => self.inst_spec(self.resolve_type(n, env, line)?),
             TypeExpr::Union(_) => {
                 return Err(Diagnostic::runtime(
                     "メソッドの引数（ディスパッチ条件）には `|` を使えません。メソッドを分けてください",
@@ -448,9 +458,31 @@ impl Interp {
         }
     }
 
+    fn check_method_args(&self, g: &Generic, m: &Method, args: &[Value], line: u32) -> R<()> {
+        if self.applicable(m, args) {
+            return Ok(());
+        }
+        let tys: Vec<String> = args.iter().map(|a| self.type_of(a).name.clone()).collect();
+        let mut expected: Vec<String> = m.specs.iter().map(spec_name).collect();
+        if m.variadic {
+            expected.push("...".into());
+        }
+        Err(Diagnostic::runtime(
+            format!(
+                "callNextMethod の引数 `{}({})` が次のメソッド `{}({})` と合いません",
+                g.name,
+                tys.join(", "),
+                g.name,
+                expected.join(", "),
+            ),
+            line,
+        ))
+    }
+
     /// before / after / around 付きの呼び出し（CLOS の標準メソッド結合）
     fn run_next(&mut self, ctx: &NextMethod, args: Vec<Value>, line: u32) -> R<Value> {
         if let Some((first, rest)) = ctx.arounds.split_first() {
+            self.check_method_args(&ctx.generic, first, &args, line)?;
             let next = Gc::new(NextMethod {
                 generic: ctx.generic.clone(),
                 args: args.clone(),
@@ -461,9 +493,6 @@ impl Interp {
             });
             return self.invoke(first, args, Some(next), line);
         }
-        for b in &ctx.befores {
-            self.invoke(b, args.clone(), None, line)?;
-        }
         let (first, rest) = match ctx.primaries.split_first() {
             Some(x) => x,
             None => {
@@ -473,6 +502,17 @@ impl Interp {
                 ));
             }
         };
+        // `:before` の副作用が走る前に、これから呼ぶメソッドすべてに引数が合うか確かめる
+        for b in &ctx.befores {
+            self.check_method_args(&ctx.generic, b, &args, line)?;
+        }
+        self.check_method_args(&ctx.generic, first, &args, line)?;
+        for a in &ctx.afters {
+            self.check_method_args(&ctx.generic, a, &args, line)?;
+        }
+        for b in &ctx.befores {
+            self.invoke(b, args.clone(), None, line)?;
+        }
         let next = if rest.is_empty() {
             None
         } else {
@@ -709,18 +749,18 @@ impl Interp {
                 ..
             } => {
                 let v = self.eval(value, env)?;
-                if let Some(ty) = ty {
-                    if !self.value_matches(&v, ty, env, *line)? {
-                        return Err(Diagnostic::runtime(
-                            format!(
-                                "`{}` は {} のはずですが、{} でした",
-                                name,
-                                type_expr_name(ty),
-                                self.type_of(&v).name
-                            ),
-                            *line,
-                        ));
-                    }
+                if let Some(ty) = ty
+                    && !self.value_matches(&v, ty, env, *line)?
+                {
+                    return Err(Diagnostic::runtime(
+                        format!(
+                            "`{}` は {} のはずですが、{} でした",
+                            name,
+                            type_expr_name(ty),
+                            self.type_of(&v).name
+                        ),
+                        *line,
+                    ));
                 }
                 match ty {
                     Some(t) if *mutable => env.define_typed(name, v, Rc::new(t.clone())),
@@ -729,31 +769,33 @@ impl Interp {
             }
             Stmt::Assign { name, value, line, col } => {
                 let v = self.eval(value, env)?;
-                if let Some(ty) = env.var_type(name) {
-                    if !self.value_matches(&v, &ty, env, *line)? {
-                        return Err(Diagnostic::runtime(
-                            format!(
-                                "`{}` は {} のはずですが、{} を代入しようとしました",
-                                name,
-                                type_expr_name(&ty),
-                                self.type_of(&v).name
-                            ),
-                            *line,
-                        ));
-                    }
+                if let Some(ty) = env.var_type(name)
+                    && !self.value_matches(&v, &ty, env, *line)?
+                {
+                    return Err(Diagnostic::runtime(
+                        format!(
+                            "`{}` は {} のはずですが、{} を代入しようとしました",
+                            name,
+                            type_expr_name(&ty),
+                            self.type_of(&v).name
+                        ),
+                        *line,
+                    ));
                 }
                 match env.assign(name, v) {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    AssignResult::Ok => {}
+                    AssignResult::Immutable => {
                         return Err(Diagnostic::new(Code::LetReassign, *line, *col, name.chars().count()).arg(name));
                     }
-                    Err(()) if env.lookup_func(name).is_some() => {
+                    AssignResult::NotFound if env.lookup_func(name).is_some() => {
                         return Err(Diagnostic::runtime(
                             format!("`{}` は関数なので代入できません", name),
                             *line,
                         ));
                     }
-                    Err(()) => return Err(Diagnostic::runtime(format!("`{}` は定義されていません", name), *line)),
+                    AssignResult::NotFound => {
+                        return Err(Diagnostic::runtime(format!("`{}` は定義されていません", name), *line));
+                    }
                 }
             }
             Stmt::SetMember {
@@ -1289,8 +1331,8 @@ impl Interp {
                 Value::Void
             }
             ExprKind::While { cond, body } => {
-                while self.eval_bool(cond, env, "while の条件")? {
-                    self.eval(body, env)?;
+                while let Some(inner) = self.eval_cond(cond, env)? {
+                    self.eval(body, &inner)?;
                 }
                 Value::Void
             }

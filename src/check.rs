@@ -216,7 +216,18 @@ impl<'a> Checker<'a> {
                 v.expr(e);
             }
         }
-        self.void_pred_is_builtin = !methods.contains_key("void?") && !functions.contains_key("void?");
+        let rt_void_builtin = match self.it.globals.lookup_func("void?") {
+            Some(Value::Generic(g)) => {
+                let ms = g.methods.borrow();
+                ms.len() == 1
+                    && &*ms[0].module == crate::module::BASE
+                    && matches!(ms[0].qualifier, Qualifier::Primary)
+                    && matches!(ms[0].imp, Imp::Native(_))
+            }
+            _ => false,
+        };
+        self.void_pred_is_builtin =
+            rt_void_builtin && !methods.contains_key("void?") && !functions.contains_key("void?");
         self.error_is_builtin = !methods.contains_key("error!")
             && !functions.contains_key("error!")
             && !generics.contains("error!")
@@ -280,6 +291,9 @@ impl<'a> Checker<'a> {
             let mut v = FieldNames(&mut clashing_fields);
             for s in stmts {
                 v.stmt(s);
+            }
+            if let Some(e) = tail {
+                v.expr(e);
             }
         }
 
@@ -381,11 +395,16 @@ impl<'a> Checker<'a> {
 
     /// 実行時の型が覚えているフィールドの型（分からなければ Any）
     fn field_ty(&self, t: &Rc<TypeInfo>, i: usize) -> Ty {
-        match t.field_types.get(i) {
+        let base = match t.field_types.get(i) {
             Some(specs) if !specs.is_empty() => {
                 specs.iter().map(|s| self.ty_of_spec(s)).reduce(join).unwrap_or(Ty::Any)
             }
             _ => Ty::Any,
+        };
+        if t.optional.get(i).copied().unwrap_or(false) {
+            join(base, Ty::void())
+        } else {
+            base
         }
     }
 
@@ -616,10 +635,10 @@ impl<'a> Checker<'a> {
     }
     /// `let!` の `n` を注釈の型に戻す（外側の絞り込みを捨てる）
     fn widen(&mut self, n: &str) {
-        if let Some(v) = self.var(n) {
-            if let Some(d) = v.decl.clone() {
-                self.reassigned(n, d);
-            }
+        if let Some(v) = self.var(n)
+            && let Some(d) = v.decl.clone()
+        {
+            self.reassigned(n, d);
         }
     }
     /// `let!` の `n` が今のフレームで型 `ty` になった（代入やフレームを抜けた結果）
@@ -856,6 +875,13 @@ impl<'a> Checker<'a> {
                         let now = if self.fits(&vt, &d) { self.meet(&vt, &d) } else { d };
                         self.reassigned(name, now);
                     }
+                    // REPL の前の入力や import した変数
+                    None if self.runtime_var(name).is_some() => {
+                        if let Some((_, false)) = self.runtime_var(name) {
+                            let d = Diagnostic::new(Code::LetReassign, *line, *col, name.chars().count()).arg(name);
+                            self.report(d);
+                        }
+                    }
                     // 変数がどこにもない（関数ならそれは実行時に「関数なので代入できません」と教える）
                     None => {
                         if !self.visible(name) {
@@ -1044,7 +1070,8 @@ impl<'a> Checker<'a> {
                         t
                     }
                     _ => {
-                        self.expr(callee);
+                        let ct = self.expr(callee);
+                        self.not_void(&ct, callee);
                         Ty::Any
                     }
                 }
@@ -1068,7 +1095,8 @@ impl<'a> Checker<'a> {
             ExprKind::Index { target, index } => {
                 let t = self.expr(target);
                 self.not_void(&t, target);
-                self.expr(index);
+                let idx = self.expr(index);
+                self.not_void(&idx, index);
                 Ty::Any
             }
             ExprKind::With { target, fields } => {
@@ -1121,8 +1149,12 @@ impl<'a> Checker<'a> {
                 self.boolean(&t, cond);
                 // 本体は条件が成り立ったときだけ動く
                 let (then_n, _) = self.cond_facts(cond);
+                let binds = self.cond_binds(cond);
                 self.push();
                 self.apply_facts(&then_n);
+                for (n, t) in binds {
+                    self.bind(&n, t, false);
+                }
                 self.expr(body);
                 self.pop();
                 self.pop();
@@ -1191,12 +1223,11 @@ impl<'a> Checker<'a> {
                 }
                 let Some(v) = self.var(&n).cloned() else {
                     // REPL の前の入力などの変数は、抜ける枝があるときだけ絞る
-                    if live.len() == 1 {
-                        if let Some(t) = live[0].vars.get(&n) {
-                            if !t.mutable {
-                                self.bind(&n, t.ty.clone(), false);
-                            }
-                        }
+                    if live.len() == 1
+                        && let Some(t) = live[0].vars.get(&n)
+                        && !t.mutable
+                    {
+                        self.bind(&n, t.ty.clone(), false);
                     }
                     continue;
                 };
@@ -1756,7 +1787,13 @@ impl<'a> Checker<'a> {
                         Ty::Union(xs) if xs.len() == 1 => match &xs[0] {
                             Atom::Inst(r) => match self.records.get(&r.name) {
                                 Some(Some((rt, f))) if Rc::ptr_eq(rt, r) => Some(f.clone()),
-                                _ => None,
+                                _ => r.fields.as_ref().map(|names| {
+                                    names
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, n)| (n.clone(), self.field_ty(r, i)))
+                                        .collect()
+                                }),
                             },
                             _ => None,
                         },
@@ -2194,18 +2231,16 @@ impl ClosureAssigned<'_> {
                 name, mutable, value, ..
             } => {
                 self.expr(value);
-                if *mutable {
-                    if let Some(top) = self.locals.last_mut() {
-                        top.insert(name.clone());
-                    }
+                if *mutable && let Some(top) = self.locals.last_mut() {
+                    top.insert(name.clone());
                 }
             }
             Stmt::Assign { name, value, .. } => {
                 self.expr(value);
-                if let Some(top) = self.locals.last() {
-                    if !top.contains(name) {
-                        self.out.insert(name.clone());
-                    }
+                if let Some(top) = self.locals.last()
+                    && !top.contains(name)
+                {
+                    self.out.insert(name.clone());
                 }
             }
             Stmt::SetMember { recv, value, .. } => {

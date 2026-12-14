@@ -38,8 +38,17 @@ pub enum Ns {
     Func,
 }
 
-/// import した名前の出どころ（名前空間, 名前）→ モジュールの表示名
-pub type Origins = HashMap<(Ns, String), String>;
+/// import した名前の出どころ
+#[derive(Clone, Default)]
+pub struct Origin {
+    /// 同じモジュールを見分けるキー（正規化したパス、標準ライブラリはモジュール名。まとめたアクセサは空）
+    pub key: String,
+    /// エラーメッセージ用の表示名
+    pub display: String,
+}
+
+/// import した名前の出どころ（名前空間, 名前）→ 出どころ
+pub type Origins = HashMap<(Ns, String), Origin>;
 
 /// 読み込み済みのモジュール
 pub struct Module {
@@ -140,8 +149,8 @@ fn display(p: &Path) -> String {
     s.strip_prefix("./").map(str::to_string).unwrap_or(s)
 }
 
-/// ファイルのモジュールを読み込む（済んでいればそれを返す）
-fn load(it: &mut Interp, path: &Path, line: u32, col: u32) -> R<Exports> {
+/// ファイルのモジュールを読み込む（済んでいればそれを返す）。(正規化したキー, 公開した名前)
+fn load(it: &mut Interp, path: &Path, line: u32, col: u32) -> R<(String, Exports)> {
     let name = display(path);
     if !path.is_file() {
         return Err(Diagnostic::module(
@@ -152,7 +161,7 @@ fn load(it: &mut Interp, path: &Path, line: u32, col: u32) -> R<Exports> {
     }
     let key = canonical(path).unwrap_or_else(|| name.clone());
     if let Some(m) = it.modules.get(&key) {
-        return Ok(m.exports.clone());
+        return Ok((key, m.exports.clone()));
     }
     if let Some(i) = it.loading.iter().position(|(k, _)| *k == key) {
         let mut chain: Vec<String> = it.loading[i..].iter().map(|(_, n)| n.clone()).collect();
@@ -170,8 +179,8 @@ fn load(it: &mut Interp, path: &Path, line: u32, col: u32) -> R<Exports> {
     it.loading.pop();
     let m = r.map_err(|d| d.in_file(&name))?;
     let exports = m.exports.clone();
-    it.modules.insert(key, m);
-    Ok(exports)
+    it.modules.insert(key.clone(), m);
+    Ok((key, exports))
 }
 
 fn load_source(it: &mut Interp, path: &Path, name: &str, src: &str) -> R<Module> {
@@ -315,7 +324,13 @@ fn process_imports(
                 }
                 continue;
             }
-            ModRef::Std(n) if n == BASE => (BASE.to_string(), base_exports(it)),
+            ModRef::Std(n) if n == BASE => (
+                Origin {
+                    key: BASE.to_string(),
+                    display: BASE.to_string(),
+                },
+                base_exports(it),
+            ),
             ModRef::Std(n) => {
                 return Err(Diagnostic::module(
                     format!(
@@ -328,8 +343,14 @@ fn process_imports(
             }
             ModRef::File(spec) => {
                 let path = file_path(dir, spec);
-                let ex = load(it, &path, *line, *col)?;
-                (display(&path), ex)
+                let (key, ex) = load(it, &path, *line, *col)?;
+                (
+                    Origin {
+                        key,
+                        display: display(&path),
+                    },
+                    ex,
+                )
             }
         };
         // 入れる名前を選ぶ
@@ -381,7 +402,7 @@ fn accessors_only(g: &Gc<Generic>) -> bool {
     !ms.is_empty() && ms.iter().all(|m| matches!(m.imp, Imp::Accessor(_)))
 }
 
-/// 同じものか（同じモジュールを二度 import した、など）
+/// 別々のモジュールを経由しても同じ実体か（import した総称関数にメソッドを足して公開し直した場合など）
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Generic(x), Value::Generic(y)) => Gc::ptr_eq(x, y),
@@ -389,8 +410,6 @@ fn same_value(a: &Value, b: &Value) -> bool {
         (Value::Type(x), Value::Type(y)) => Rc::ptr_eq(x, y),
         (Value::Record(x), Value::Record(y)) => Gc::ptr_eq(x, y),
         (Value::List(x), Value::List(y)) => Gc::ptr_eq(x, y),
-        (Value::Native(x, _), Value::Native(y, _)) => x == y,
-        (Value::Console, Value::Console) => true,
         _ => false,
     }
 }
@@ -403,7 +422,7 @@ fn bind(
     ns: Ns,
     name: &str,
     v: Value,
-    from: &str,
+    from: &Origin,
     line: u32,
     col: u32,
 ) -> R<()> {
@@ -413,7 +432,8 @@ fn bind(
     };
     if let Some(old) = existing {
         let other = origins.get(&(ns, name.to_string())).cloned().unwrap_or_default();
-        if same_value(&old, &v) {
+        // 同じモジュールを二度 import した（プリミティブ定数も含む）、または同じ実体の再公開なら衝突ではない
+        if (!other.key.is_empty() && other.key == from.key) || same_value(&old, &v) {
             return Ok(());
         }
         // レコードのアクセサだけの総称関数は例外：別々のモジュールの同じフィールド名（`Bird` と `Dog` の `name`）は
@@ -432,13 +452,19 @@ fn bind(
                 }
             }
             imports.define_func(name, Value::Generic(g));
-            origins.insert((ns, name.to_string()), format!("{} と {}", other, from));
+            origins.insert(
+                (ns, name.to_string()),
+                Origin {
+                    key: String::new(),
+                    display: format!("{} と {}", other.display, from.display),
+                },
+            );
             return Ok(());
         }
         return Err(Diagnostic::module(
             format!(
                 "`{}` が {} と {} の両方から import されています。`import ... {{ 名前 }}` で絞ってください",
-                name, other, from
+                name, other.display, from.display
             ),
             line,
             col,
@@ -452,7 +478,10 @@ fn bind(
         };
         if mine {
             return Err(Diagnostic::module(
-                format!("`{}` はもう定義されているので、{} から import できません", name, from),
+                format!(
+                    "`{}` はもう定義されているので、{} から import できません",
+                    name, from.display
+                ),
                 line,
                 col,
             ));
@@ -462,7 +491,7 @@ fn bind(
         Ns::Var => imports.define(name, v, false),
         Ns::Func => imports.define_func(name, v),
     }
-    origins.insert((ns, name.to_string()), from.to_string());
+    origins.insert((ns, name.to_string()), from.clone());
     Ok(())
 }
 
@@ -494,7 +523,10 @@ fn check_own_definitions(stmts: &[Stmt], imports: &Env, origins: &Origins) -> R<
             Ns::Func => imports.funcs.borrow().contains_key(name),
         };
         if taken {
-            let from = origins.get(&(ns, name.clone())).cloned().unwrap_or_default();
+            let from = origins
+                .get(&(ns, name.clone()))
+                .map(|o| o.display.as_str())
+                .unwrap_or("");
             return Err(Diagnostic::module(
                 format!(
                     "`{}` は {} から import しているので、同じ名前を定義できません。import を `{{ ... }}` で絞るか、名前を変えてください",

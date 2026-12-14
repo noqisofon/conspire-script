@@ -333,10 +333,22 @@ pub fn install(it: &mut Interp) {
         Ok(Value::Bool(a[0].is_zero()))
     });
     add(it, "positive?", vec![number.clone()], false, |_, a, _| {
-        Ok(Value::Bool(a[0].to_f64().unwrap() > 0.0))
+        let p = match &a[0] {
+            Value::Int(n) => n.is_positive(),
+            Value::Rat(r) => r.is_positive(),
+            Value::Float(f) => *f > 0.0,
+            _ => unreachable!(),
+        };
+        Ok(Value::Bool(p))
     });
     add(it, "negative?", vec![number.clone()], false, |_, a, _| {
-        Ok(Value::Bool(a[0].to_f64().unwrap() < 0.0))
+        let n = match &a[0] {
+            Value::Int(n) => n.is_negative(),
+            Value::Rat(r) => r.is_negative(),
+            Value::Float(f) => *f < 0.0,
+            _ => unreachable!(),
+        };
+        Ok(Value::Bool(n))
     });
     add(it, "integer?", vec![any.clone()], false, |_, a, _| {
         Ok(Value::Bool(matches!(a[0], Value::Int(_))))
@@ -449,12 +461,12 @@ pub fn install(it: &mut Interp) {
         Ok(Value::Float(a[0].to_f64().unwrap().powf(a[1].to_f64().unwrap())))
     });
     add(it, "sqrt", vec![number.clone()], false, |_, a, _| {
-        if let Value::Int(n) = &a[0] {
-            if !n.is_negative() {
-                let r = n.sqrt();
-                if &(&r * &r) == n {
-                    return Ok(Value::Int(r));
-                }
+        if let Value::Int(n) = &a[0]
+            && !n.is_negative()
+        {
+            let r = n.sqrt();
+            if &(&r * &r) == n {
+                return Ok(Value::Int(r));
             }
         }
         Ok(Value::Float(a[0].to_f64().unwrap().sqrt()))
@@ -646,8 +658,7 @@ pub fn install(it: &mut Interp) {
         false,
         |_, a, line| {
             let (from, to) = (int(&a[0]), int(&a[1]));
-            let n = (to - from).to_i64().unwrap_or(0);
-            if n > 50_000_000 {
+            if to > from && (to - from) > BigInt::from(50_000_000) {
                 return err("range が大きすぎます", line);
             }
             let mut out = Vec::new();

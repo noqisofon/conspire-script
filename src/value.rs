@@ -33,6 +33,14 @@ pub struct Scope {
     pub parent: Option<Env>,
 }
 
+/// 変数への代入の結果
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AssignResult {
+    Ok,
+    Immutable,
+    NotFound,
+}
+
 impl Scope {
     pub fn new(parent: Option<Env>) -> Env {
         live::inc(&live::SCOPES);
@@ -97,18 +105,18 @@ impl Scope {
     pub fn define_func(&self, name: &str, value: Value) {
         self.funcs.borrow_mut().insert(name.to_string(), value);
     }
-    /// 代入。Ok(true) 成功 / Ok(false) let で宣言されている / Err 見つからない
-    pub fn assign(&self, name: &str, value: Value) -> Result<bool, ()> {
+    /// 代入
+    pub fn assign(&self, name: &str, value: Value) -> AssignResult {
         if let Some(b) = self.vars.borrow_mut().get_mut(name) {
             if !b.mutable {
-                return Ok(false);
+                return AssignResult::Immutable;
             }
             b.value = value;
-            return Ok(true);
+            return AssignResult::Ok;
         }
         match &self.parent {
             Some(p) => p.assign(name, value),
-            None => Err(()),
+            None => AssignResult::NotFound,
         }
     }
 }

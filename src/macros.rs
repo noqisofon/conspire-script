@@ -525,14 +525,14 @@ impl Writer<'_> {
                         ));
                     };
                     for k in 0..count {
-                        if k > 0 {
-                            if let Some(s) = sep {
-                                self.out.push(Token {
-                                    tok: s.tok.clone(),
-                                    line: self.line,
-                                    col: self.col,
-                                });
-                            }
+                        if k > 0
+                            && let Some(s) = sep
+                        {
+                            self.out.push(Token {
+                                tok: s.tok.clone(),
+                                line: self.line,
+                                col: self.col,
+                            });
                         }
                         path.push(k);
                         self.write(inner, path)?;
