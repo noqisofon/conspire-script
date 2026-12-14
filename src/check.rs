@@ -26,6 +26,8 @@ enum Atom {
     Inst(Rc<TypeInfo>),
     /// 型そのもの（`Type[T]`）
     TypeOf(Rc<TypeInfo>),
+    /// 分からない値。`Any` と違って union に入れられるので、「分からないか void」（`_ | void`）を表せる
+    Unknown,
 }
 
 /// 静的な型。`Any` は「分からない」（漸進的な型の dynamic）。
@@ -53,7 +55,7 @@ impl Ty {
 
 fn same_atom(a: &Atom, b: &Atom) -> bool {
     match (a, b) {
-        (Atom::Void, Atom::Void) => true,
+        (Atom::Void, Atom::Void) | (Atom::Unknown, Atom::Unknown) => true,
         (Atom::Inst(x), Atom::Inst(y)) | (Atom::TypeOf(x), Atom::TypeOf(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
@@ -61,7 +63,15 @@ fn same_atom(a: &Atom, b: &Atom) -> bool {
 
 fn join(a: Ty, b: Ty) -> Ty {
     match (a, b) {
-        (Ty::Any, _) | (_, Ty::Any) => Ty::Any,
+        // 分からない値と void かもしれない値を合わせたら、void の可能性は残す
+        (Ty::Any, Ty::Union(xs)) | (Ty::Union(xs), Ty::Any) => {
+            if xs.iter().any(|a| matches!(a, Atom::Void)) {
+                Ty::Union(vec![Atom::Unknown, Atom::Void])
+            } else {
+                Ty::Any
+            }
+        }
+        (Ty::Any, Ty::Any) => Ty::Any,
         (Ty::Union(mut xs), Ty::Union(ys)) => {
             for y in ys {
                 if !xs.iter().any(|x| same_atom(x, &y)) {
@@ -76,6 +86,7 @@ fn join(a: Ty, b: Ty) -> Ty {
 fn atom_name(a: &Atom) -> String {
     match a {
         Atom::Void => "void".into(),
+        Atom::Unknown => "_".into(),
         Atom::Inst(t) => t.name.clone(),
         Atom::TypeOf(t) => format!("Type[{}]", t.name),
     }
@@ -134,6 +145,10 @@ pub struct Checker<'a> {
     records: HashMap<String, Option<RecordTy>>,
     fns: HashMap<String, FnInfo>,
     frames: Vec<Frame>,
+    /// `void?` が組み込みのままか（利用者がメソッドや関数を足していないか）
+    void_pred_is_builtin: bool,
+    /// `is` の左辺の型（式の場所 → 型）。条件の束縛を求めるときに使う
+    is_subject: HashMap<*const Expr, Ty>,
     /// `@unchecked` の中（と、型だけ知りたいとき）にいる深さ
     quiet: usize,
     errors: Vec<Diagnostic>,
@@ -148,6 +163,8 @@ pub fn check(it: &Interp, stmts: &[Stmt], tail: Option<&Expr>) -> Result<(), Dia
         fns: HashMap::new(),
         frames: vec![Frame::default()],
         quiet: 0,
+        void_pred_is_builtin: true,
+        is_subject: HashMap::new(),
         errors: vec![],
     };
     c.collect(stmts, tail);
@@ -181,6 +198,7 @@ impl<'a> Checker<'a> {
                 v.expr(e);
             }
         }
+        self.void_pred_is_builtin = !methods.contains_key("void?") && !functions.contains_key("void?");
         let names: Vec<String> = self.record_defs.keys().cloned().collect();
         for n in names {
             self.record(&n, &mut vec![]);
@@ -445,6 +463,7 @@ impl<'a> Checker<'a> {
     fn atom_compat(&self, a: &Atom, b: &Atom) -> bool {
         let tt = &self.it.types.type_;
         match (a, b) {
+            (Atom::Unknown, _) | (_, Atom::Unknown) => true,
             (Atom::Void, Atom::Void) => true,
             (Atom::Inst(x), Atom::Inst(y)) => self.sub(x, y) || self.sub(y, x),
             (Atom::TypeOf(x), Atom::TypeOf(y)) => self.sub(x, y) || self.sub(y, x),
@@ -781,7 +800,9 @@ impl<'a> Checker<'a> {
                 t
             }
             ExprKind::Is { expr, pat } => {
-                self.expr(expr);
+                let t = self.expr(expr);
+                let key: *const Expr = &**expr;
+                self.is_subject.insert(key, t);
                 self.pattern_exprs(pat);
                 Ty::one(Atom::Inst(self.it.types.boolean.clone()))
             }
@@ -829,7 +850,12 @@ impl<'a> Checker<'a> {
             ExprKind::While { cond, body } => {
                 let t = self.expr(cond);
                 self.boolean(&t, cond);
+                // 本体は条件が成り立ったときだけ動く。絞るのは let と引数だけなので、本体の中の代入で崩れない
+                let (then_n, _) = self.cond_facts(cond);
+                self.push();
+                self.apply_facts(&then_n);
                 self.expr(body);
+                self.pop();
                 Ty::void()
             }
         }
@@ -858,7 +884,10 @@ impl<'a> Checker<'a> {
     fn boolean(&mut self, t: &Ty, e: &Expr) {
         let Ty::Union(xs) = t else { return };
         let b = &self.it.types.boolean;
-        if xs.iter().all(|a| matches!(a, Atom::Inst(x) if Rc::ptr_eq(x, b))) {
+        if xs
+            .iter()
+            .all(|a| matches!(a, Atom::Unknown) || matches!(a, Atom::Inst(x) if Rc::ptr_eq(x, b)))
+        {
             return;
         }
         let d = Diagnostic::new(Code::NonBooleanCondition, e.line, e.col, 1).arg(&ty_name(t));
@@ -1010,23 +1039,17 @@ impl<'a> Checker<'a> {
                     _ => (vec![], vec![]),
                 }
             }
-            ExprKind::Call { callee, args } if args.len() == 1 => {
-                // void?(x) は x is void と同じ
-                if let (ExprKind::Ident(f), ExprKind::Ident(n)) = (&callee.kind, &args[0].kind)
-                    && f == "void?"
-                    && self.bare(f).is_none()
-                {
-                    {
-                        if let Some((t, false)) = self.lookup_var(n) {
-                            return (
-                                vec![(n.clone(), Ty::void())],
-                                vec![(n.clone(), self.minus(&t, &Ty::void()))],
-                            );
-                        }
-                    }
+            // void?(x)・x.void?・x.void?() は x is void と同じ
+            ExprKind::Call { callee, args } if args.len() == 1 => match (&callee.kind, &args[0].kind) {
+                (ExprKind::Ident(f), ExprKind::Ident(n)) if f == "void?" && self.bare(f).is_none() => {
+                    self.void_facts(n)
                 }
-                (vec![], vec![])
-            }
+                _ => (vec![], vec![]),
+            },
+            ExprKind::Member { recv, name, args, .. } if name == "void?" && args.is_empty() => match &recv.kind {
+                ExprKind::Ident(n) => self.void_facts(n),
+                _ => (vec![], vec![]),
+            },
             ExprKind::Unary { op: UnOp::Not, expr } => {
                 let (a, b) = self.cond_facts(expr);
                 (b, a)
@@ -1051,11 +1074,30 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `void?` で x を確かめたときの事実。利用者が `void?` にメソッドを足していたら絞らない
+    fn void_facts(&self, n: &str) -> (Facts, Facts) {
+        if !self.void_pred_is_builtin {
+            return (vec![], vec![]);
+        }
+        match self.lookup_var(n) {
+            Some((t, false)) => (
+                vec![(n.to_string(), Ty::void())],
+                vec![(n.to_string(), self.minus(&t, &Ty::void()))],
+            ),
+            _ => (vec![], vec![]),
+        }
+    }
+
     /// `if` の条件の `is` が束縛する名前（実行時と同じく、`is` と `&&` のつながりだけ）
     fn cond_binds(&mut self, e: &Expr) -> Vec<(String, Ty)> {
         match &e.kind {
             ExprKind::Is { expr, pat } => {
-                let t = self.expr_ty_quiet(expr);
+                // 条件はすでに一度検査してあるので、そのときの型を使う（検査し直すと入れ子で指数的に遅くなる）
+                let key: *const Expr = &**expr;
+                let t = match self.is_subject.get(&key) {
+                    Some(t) => t.clone(),
+                    None => self.expr_ty_quiet(expr),
+                };
                 let mut out = vec![];
                 self.pattern_binds(pat, &t, &mut out);
                 out

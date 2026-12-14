@@ -40,6 +40,9 @@ pub struct Parser {
 
 type PResult<T> = Result<T, Diagnostic>;
 
+/// 知っている注釈。打ち間違い（`@uncheked`）を黙って読み飛ばさないよう、これ以外はエラーにする
+const KNOWN_DECORATORS: &[&str] = &["alibi", "unchecked"];
+
 /// 測った断片：元の列で何トークンぶんだったかと、展開を終えたトークン
 type Measured = (usize, Vec<Token>);
 
@@ -261,7 +264,23 @@ impl Parser {
                     }
                 }
             }
-            if crate::macros::strip_marks_in(&name) == "unchecked" {
+            let plain = crate::macros::strip_marks_in(&name);
+            if !KNOWN_DECORATORS.contains(&plain.as_str()) {
+                return Err(Diagnostic::syntax(
+                    &format!(
+                        "`@{}` という注釈は知りません（使えるのは {}）",
+                        plain,
+                        KNOWN_DECORATORS
+                            .iter()
+                            .map(|d| format!("`@{}`", d))
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    ),
+                    at.line,
+                    at.col,
+                ));
+            }
+            if plain == "unchecked" {
                 if reason.trim().is_empty() {
                     return Err(Diagnostic::syntax(
                         "`@unchecked` には理由を書いてください（`@unchecked(\"理由\")`）",

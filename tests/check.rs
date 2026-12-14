@@ -337,3 +337,103 @@ fn examples_pass_the_checker() {
         }
     }
 }
+
+// ---------------------------------------------------------------- レビューで見つかったもの（PR 6）
+
+#[test]
+fn void_predicate_in_method_form_narrows() {
+    let src = "let x: string | void = 'ab';
+        if !x.void? { console.log(x.length); }
+        if !x.void?() { console.log(x.length); }
+        if x.void? { console.log('なし'); } else { console.log(x.length); }";
+    assert_eq!(run(src), "2\n2\n2\n");
+    // 利用者が void? にメソッドを足したら、組み込みの意味とは限らないので絞らない
+    rejects(
+        "record P { a: Integer }
+        method void?(p: P) { true }
+        let x: string | void = 'ab';
+        if !x.void? { x.length; }",
+        Code::MaybeVoid,
+    );
+}
+
+#[test]
+fn while_condition_narrows_the_body() {
+    let src = "let x: string | void = 'ab';
+        let! i = 0;
+        while !(x is void) && i < 1 { console.log(x.length); i = i + 1; }";
+    assert_eq!(run(src), "2\n");
+    rejects(
+        "let x: string | void = 'ab'; let! i = 0; while i < 1 { x.length; i = i + 1; }",
+        Code::MaybeVoid,
+    );
+}
+
+#[test]
+fn unknown_then_branch_keeps_void() {
+    // then 側の型が分からなくても、else のない if の void は残る
+    let msg = rejects(
+        "let c = false; let y = if c { 'a'.toString() }; console.log(y.length);",
+        Code::MaybeVoid,
+    );
+    assert!(msg.contains("`y` may be void"), "{}", msg);
+    rejects(
+        "let c = false; let y = if c { 'a'.toString() }; let z: string = y;",
+        Code::MaybeVoid,
+    );
+    rejects(
+        "let c = false; let b = if c { true.WHAT }; if b { 1 }",
+        Code::NonBooleanCondition,
+    );
+    // 絞り込めば通る
+    assert_eq!(
+        run("let c = true; let y = if c { 'a'.toString() }; if y is void { 0 } else { console.log(y.length); }"),
+        "1\n"
+    );
+    // else があれば分からないまま
+    assert_eq!(
+        run("let c = true; let y = if c { 'ab'.toString() } else { 'c' }; console.log(y.length);"),
+        "2\n"
+    );
+}
+
+#[test]
+fn nested_is_conditions_are_checked_in_linear_time() {
+    let mut e = String::from("1");
+    for _ in 0..24 {
+        e = format!(
+            "if (if true {{ {} }} else {{ 0 }}) is Integer n {{ n }} else {{ 0 }}",
+            e
+        );
+    }
+    let src = format!("console.log({});", e);
+    // 入れ子が深いので、パーサーと評価器のために大きなスタックで動かす（CLI と同じ）
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || {
+            // 静的検査を外したときとの差だけを測る（2^24 回なら何十秒もかかる）
+            let start = std::time::Instant::now();
+            run_capture_with(&src, false).unwrap();
+            let unchecked = start.elapsed();
+            let start = std::time::Instant::now();
+            assert_eq!(run(&src), "1\n");
+            let checked = start.elapsed();
+            assert!(
+                checked < unchecked * 4 + std::time::Duration::from_millis(500),
+                "{:?} vs {:?}",
+                checked,
+                unchecked
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn unknown_decorators_are_rejected() {
+    let e = run_capture("@uncheked(\"理由\") let x = 1;").unwrap_err();
+    assert_eq!(e.code, Code::Syntax);
+    assert!(e.args[0].contains("@uncheked"), "{}", e.args[0]);
+    assert_eq!(run("@alibi(\"軽い\") let x = 1; console.log(x);"), "1\n");
+}
