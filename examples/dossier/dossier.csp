@@ -29,7 +29,11 @@
 //   [[ページ名|表示]]     → <a href="/wiki/ページ名">表示</a>
 //   **強調**              → <strong>強調</strong>（中にリンクを書ける）
 //
-// - 閉じていない [[ や ** 、中身が空の [[]] や ****、中に [[ を含む [[…]] は、そのまま文字として出す
+// - 閉じていない [[ や ** 、中身が空の ****、中に [[ を含む [[…]]、ページ名が空・. ・.. の [[…]]
+//   （[[]]、[[|表示]]、[[..]] など）は、そのまま文字として出す
+// - 強調を閉じる ** は、リンクの中のものを数えない（**[[2**8]]** は強調の中のリンク）
+// - ページ名は HTML に書き出すときに %XX にするだけで、ファイルのパスに使えるかは確かめない。
+//   保存する側（M1）で、復号したページ名を検査してからパスにすること（../ などに注意）
 // - それ以外の文字はすべて escapeHtml を通す。生の HTML は書けない
 
 // ---------------------------------------------------------------- HTML
@@ -79,9 +83,31 @@ function percentEncode(s: string) {
 
 // ---------------------------------------------------------------- 行の中
 
-function linkHtml(body: string, base: string) {
+// [[ … ]] の中身からページ名を取り出す（| の前。前後の空白は除く）
+function linkTarget(body: string) {
   let bar = body.indexOf('|');
-  let target = if bar is void { body.trim() } else { body.take(bar).trim() };
+  if bar is void { body.trim() } else { body.take(bar).trim() }
+}
+
+// ページ名として使えるか。空と、URL のパスで特別な意味を持つ . / .. は使えない
+function pageName?(t: string) {
+  !t.empty? && !eq?(t, '.') && !eq?(t, '..')
+}
+
+// s の l 文字目の [[ がリンクとして読めるなら、閉じる ]] の位置。読めなければ void
+function linkClose(s: string, l: Integer) {
+  let close = s.indexOf(']]', l + 2);
+  if close is void {
+    void
+  } else {
+    let body = s.slice(l + 2, close);
+    if body.includes?('[[') || !pageName?(linkTarget(body)) { void } else { close }
+  }
+}
+
+function linkHtml(body: string, base: string) {
+  let target = linkTarget(body);
+  let bar = body.indexOf('|');
   let label = if bar is void { target } else { body.drop(bar + 1).trim() };
   let label = if label.empty? { target } else { label };
   '<a href="' + escapeHtml(base + percentEncode(target)) + '">' + escapeHtml(label) + '</a>'
@@ -105,32 +131,41 @@ function inline(s: string, base: string, acc: string) {
 // s の l 文字目から [[ が始まる
 function link(s: string, l: Integer, base: string, acc: string) {
   let before = acc + escapeHtml(s.take(l));
-  let after = s.drop(l + 2);
-  let close = after.indexOf(']]');
+  let close = linkClose(s, l);
   if close is void {
-    inline(after, base, before + '[[')
+    inline(s.drop(l + 2), base, before + '[[')
   } else {
-    let body = after.take(close);
-    if body.trim().empty? || body.includes?('[[') {
-      inline(after, base, before + '[[')
-    } else {
-      inline(after.drop(close + 2), base, before + linkHtml(body, base))
-    }
+    inline(s.drop(close + 2), base, before + linkHtml(s.slice(l + 2, close), base))
+  }
+}
+
+// from 文字目から後ろで、強調を閉じる ** の位置。リンクの中の ** は飛ばす
+function strongClose(s: string, from: Integer) {
+  let b = s.indexOf('**', from);
+  let l = s.indexOf('[[', from);
+  if b is void {
+    void
+  } else if l is void {
+    b
+  } else if b < l {
+    b
+  } else {
+    let close = linkClose(s, l);
+    if close is void { strongClose(s, l + 2) } else { strongClose(s, close + 2) }
   }
 }
 
 // s の b 文字目から ** が始まる
 function strong(s: string, b: Integer, base: string, acc: string) {
   let before = acc + escapeHtml(s.take(b));
-  let after = s.drop(b + 2);
-  let close = after.indexOf('**');
+  let close = strongClose(s, b + 2);
   if close is void {
-    inline(after, base, before + '**')
-  } else if zero?(close) {
-    inline(after.drop(2), base, before + '****')
+    inline(s.drop(b + 2), base, before + '**')
+  } else if eq?(close, b + 2) {
+    inline(s.drop(b + 4), base, before + '****')
   } else {
-    let inner = inline(after.take(close), base, '');
-    inline(after.drop(close + 2), base, before + '<strong>' + inner + '</strong>')
+    let inner = inline(s.slice(b + 2, close), base, '');
+    inline(s.drop(close + 2), base, before + '<strong>' + inner + '</strong>')
   }
 }
 

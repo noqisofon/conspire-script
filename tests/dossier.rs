@@ -184,3 +184,29 @@ fn demo_page() {
         out
     );
 }
+
+#[test]
+fn links_without_a_page_name_are_literal() {
+    // ページ名の側だけが空でも、見えないリンクや /wiki/ へのリンクにしない
+    assert_eq!(wiki("[[|表示]]"), "<p>[[|表示]]</p>");
+    assert_eq!(wiki("[[ |x]]"), "<p>[[ |x]]</p>");
+    assert_eq!(wiki("[[|]]"), "<p>[[|]]</p>");
+    // . と .. はブラウザがパスの一区切りとして解決してしまう
+    assert_eq!(wiki("[[.]] [[..|上]]"), "<p>[[.]] [[..|上]]</p>");
+    // . を含むだけの名前は使える
+    assert_eq!(
+        wiki("[[...]] [[a.b]]"),
+        "<p><a href=\"/wiki/...\">...</a> <a href=\"/wiki/a.b\">a.b</a></p>"
+    );
+}
+
+#[test]
+fn strong_does_not_close_inside_a_link() {
+    assert_eq!(
+        wiki("**[[2**8]]**"),
+        "<p><strong><a href=\"/wiki/2%2A%2A8\">2**8</a></strong></p>"
+    );
+    // 読めないリンクの中の ** は数える
+    assert_eq!(wiki("**[[a** b"), "<p><strong>[[a</strong> b</p>");
+    assert_eq!(wiki("**a [[|x**]] b**"), "<p><strong>a [[|x</strong>]] b**</p>");
+}
