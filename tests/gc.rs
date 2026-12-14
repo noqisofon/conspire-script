@@ -132,7 +132,7 @@ fn closures_after_many_integers_are_still_traced() {
 
 #[test]
 fn modules_are_freed_with_the_interpreter() {
-    // import したモジュールの環境と、まとめた総称関数（merged を辿る）も、インタプリタと一緒に消える
+    // import したモジュールの環境と、モジュールをまたいでメソッドを足した総称関数も、インタプリタと一緒に消える
     let dir = std::env::temp_dir().join(format!("conspire-gc-modules-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -140,7 +140,7 @@ fn modules_are_freed_with_the_interpreter() {
         "export record A { x: Integer }\nexport method area(a: A) { a.x }\nexport function mk(n) { function inner() { n } inner }",
     )
     .unwrap();
-    std::fs::write(dir.join("b.csp"), "export record B { y: Integer }\nexport method area(b: B) { b.y }").unwrap();
+    std::fs::write(dir.join("b.csp"), "import 'a' { area };\nexport record B { y: Integer }\nexport method area(b: B) { b.y }").unwrap();
     let main = dir.join("main.csp");
     let mut it = Interp::new(main.to_str().unwrap());
     it.captured = Some(String::new());

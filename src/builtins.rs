@@ -258,7 +258,6 @@ pub fn install(it: &mut Interp) {
             Value::Generic(g) => g.clone(),
             _ => unreachable!(),
         };
-        let g = Generic::resolve(&g);
         let ms = g.methods.borrow();
         let mut out = Vec::new();
         for m in ms.iter() {

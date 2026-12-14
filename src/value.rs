@@ -199,8 +199,6 @@ pub struct Generic {
     pub line: u32,
     /// 定義したモジュール
     pub module: Rc<str>,
-    /// 別のモジュールの同じ名前の総称関数とまとめたら、まとめた先（メソッドはそちらに移してある）
-    pub merged: RefCell<Option<Gc<Generic>>>,
 }
 
 impl Generic {
@@ -211,19 +209,7 @@ impl Generic {
             pure,
             line,
             module,
-            merged: RefCell::new(None),
         })
-    }
-    /// まとめた先をたどった、実際にメソッドを持っている総称関数
-    pub fn resolve(this: &Gc<Generic>) -> Gc<Generic> {
-        let mut g = this.clone();
-        loop {
-            let next = g.merged.borrow().clone();
-            match next {
-                Some(n) => g = n,
-                None => return g,
-            }
-        }
     }
 }
 
@@ -349,7 +335,7 @@ impl Value {
             }
             Value::Type(t) => out.push_str(&t.name),
             Value::Closure(c) => write!(out, "<function {}>", c.name).unwrap(),
-            Value::Generic(g) => write!(out, "<generic {} ({} methods)>", g.name, Generic::resolve(g).methods.borrow().len()).unwrap(),
+            Value::Generic(g) => write!(out, "<generic {} ({} methods)>", g.name, g.methods.borrow().len()).unwrap(),
             Value::Native(n, _) => write!(out, "<builtin {}>", n).unwrap(),
             Value::Next(_) => out.push_str("<callNextMethod>"),
             Value::Console => out.push_str("<console>"),
@@ -491,7 +477,6 @@ unsafe impl<V: Visitor> TraceWith<V> for Method {
 
 unsafe impl<V: Visitor> TraceWith<V> for Generic {
     fn accept(&self, v: &mut V) -> Result<(), ()> {
-        self.merged.accept(v)?;
         self.methods.accept(v)
     }
 }

@@ -271,9 +271,10 @@ fn own_definition_cannot_reuse_an_imported_name() {
 }
 
 #[test]
-fn generics_from_two_modules_merge_when_types_differ() {
+fn separately_declared_generics_clash_even_when_types_differ() {
+    // 別々に宣言された同じ名前の総称関数は、メソッドの型が違っても import でエラー（2026-12-14 利用者の決定）
     let dir = files(
-        "merge",
+        "separate-generics",
         &[
             (
                 "circle.csp",
@@ -283,21 +284,18 @@ fn generics_from_two_modules_merge_when_types_differ() {
                 "square.csp",
                 "export record Square { side: Integer }\nexport method area(s: Square) { s.side * s.side }",
             ),
+            ("main.csp", "import 'circle';\nimport 'square';"),
+            // 名前を絞れば避けられる
             (
-                "main.csp",
-                "import 'circle';\nimport 'square';\nconsole.log(area(Circle { r: 2 }), area(Square { side: 3 }));",
+                "narrowed.csp",
+                "import 'circle';\nimport 'square' { Square };\nconsole.log(area(Circle { r: 1 }), Square { side: 2 }.side);",
             ),
-            (
-                "dup.csp",
-                "export record Dummy { x: Integer }\nexport method area(c) { 0 }",
-            ),
-            ("dup2.csp", "export method area(c) { 1 }"),
-            ("conflict.csp", "import 'dup';\nimport 'dup2';"),
         ],
     );
-    assert_eq!(run(&dir, "main.csp"), "12 9\n");
-    let d = fails(&dir, "conflict.csp", Code::Module);
-    assert!(msg(&d).contains("同じ型のメソッド"), "{}", msg(&d));
+    let d = fails(&dir, "main.csp", Code::Module);
+    assert!(msg(&d).contains("`area`") && msg(&d).contains("両方"), "{}", msg(&d));
+    assert_eq!(d.line, 2);
+    assert_eq!(run(&dir, "narrowed.csp"), "3 2\n");
 }
 
 #[test]
@@ -500,7 +498,10 @@ fn exported_classes_and_unchecked_definitions() {
                  @unchecked(\"試験\") export function loose(x) { x }
                  export @unchecked(\"試験\") function loose2(x) { x }",
             ),
-            ("main.csp", "import 'bird';\nconsole.log(Piyo { name: 'ぴよ' }.speak, loose(1), loose2(2));"),
+            (
+                "main.csp",
+                "import 'bird';\nconsole.log(Piyo { name: 'ぴよ' }.speak, loose(1), loose2(2));",
+            ),
         ],
     );
     assert_eq!(run(&dir, "main.csp"), "ぴよ：ぴよ！ 1 2\n");

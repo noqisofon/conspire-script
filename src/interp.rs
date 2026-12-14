@@ -307,7 +307,6 @@ impl Interp {
     }
 
     fn dispatch(&self, g: &Gc<Generic>, args: &[Value], line: u32) -> R<Plan> {
-        let g = &Generic::resolve(g);
         let mut plan = Plan {
             arounds: vec![],
             befores: vec![],
@@ -535,7 +534,7 @@ impl Interp {
     /// 一番近い総称関数を再利用し、function ならエラーにする（黙って置き換えない）。
     fn lookup_generic_for_def(&self, name: &str, env: &Env, line: u32, pure: bool) -> R<Gc<Generic>> {
         match env.lookup_func(name) {
-            Some(Value::Generic(g)) => Ok(Generic::resolve(&g)),
+            Some(Value::Generic(g)) => Ok(g),
             Some(Value::Closure(_)) => Err(Diagnostic::runtime(
                 format!(
                     "`{}` は function なので、総称関数にはできません。最初から generic で宣言してください",

@@ -312,7 +312,6 @@ impl<'a> Checker<'a> {
 
     /// 実行中のインタプリタ（prelude と REPL のグローバル）にある総称関数のメソッド
     fn runtime_methods(&self, g: &crate::value::Gc<crate::value::Generic>) -> Option<Vec<SMethod>> {
-        let g = crate::value::Generic::resolve(g);
         let ms = g.methods.borrow();
         // `:around` は戻り値を差し替えられるので、一つでもあれば戻り値の型は分からない
         let around = ms.iter().any(|m| matches!(m.qualifier, Qualifier::Around));
