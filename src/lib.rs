@@ -8,6 +8,7 @@ pub mod interp;
 pub mod lexer;
 pub mod macros;
 pub mod parser;
+pub mod strings;
 pub mod value;
 
 pub use interp::Interp;

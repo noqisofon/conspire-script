@@ -181,6 +181,8 @@ pub struct Method {
     pub qualifier: Qualifier,
     pub imp: Imp,
     pub line: u32,
+    /// 戻り値の型（組み込み用。候補の union）。静的検査が使う。`None` は分からない
+    pub ret: Option<Vec<Spec>>,
 }
 
 pub struct Generic {

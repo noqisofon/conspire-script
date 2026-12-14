@@ -13,6 +13,7 @@ src/
   ast.rs       構文木
   interp.rs    評価器（多重ディスパッチ、メソッド結合、末尾呼び出し）
   builtins.rs  prelude（組み込みの型と総称関数）
+  strings.rs   文字列ライブラリ（考え方は SRFI 152、名前は JS の String）
   value.rs     値と型
   diag.rs      constable の診断と `conspire interrogate`
   check.rs     実行前の静的検査（漸進的な型と `is` による絞り込み）
@@ -254,11 +255,76 @@ union と相性が悪く、全部の式に型を付けようとすると誤検�
 **まだ見ないもの（次の候補）**
 
 - 早期リターンによる絞り込み、`let!` の絞り込み（代入を追う必要がある）
-- `function` / `method` の戻り値の型（注釈の書き方から決める）、組み込み関数の戻り値の型
+- `function` / `method` の戻り値の型（注釈の書き方から決める）。組み込み関数の戻り値の型は
+  文字列ライブラリから付け始めた（下の「文字列ライブラリ」）。`Integer.parse` などはまだ
 - リストの要素の型（`List[Integer]` は今は `List` として扱う）
 - レコードリテラルのフィールドの過不足・型、未定義の名前、`.` で呼べない名前
 - `let!` への代入と注釈の食い違い（実行時も今は確かめていない）
 - 違反を一つずつでなく全部出す（今は最初の一つで止まる）
+
+### 文字列ライブラリ（考え方は SRFI、名前は JS）
+
+2026-12-14 に入れた（`src/strings.rs`、テストは `tests/strings.rs`）。利用者の指示は
+「考え方は SRFI、名前は JS の String 風」。
+今は prelude に入っている。モジュールが入ったら、暗黙に import される `conspire.base` の一部にする
+（R7RS の `(scheme base)` 風。明示的に import した名前の方が優先される。2026-12-14 利用者の方針）。
+
+**下敷きにした SRFI は 152**（R7RS 向けに整理された添字ベースの文字列ライブラリ）。
+
+- SRFI 13 は大きすぎ、可変な文字列の操作（`string-fill!` など）も多い。SRFI 152 はその整理版で、
+  添字ベース・範囲を確かめる・不変な使い方が中心、という点がこの言語に合う
+- SRFI 130（カーソル）は UTF-8 で O(1) に進めるのが利点だが、JS 風の名前（`indexOf` が数を返す）と
+  噛み合わない。添字をコードポイントで数えるので、添字を使う操作は**どれも O(n)**
+  （ASCII だけの文字列でも、ASCII かどうかを確かめるのに全体を走査する）。`s.indexOf(t, i)` を
+  `i` を進めながら繰り返すと二次的に遅くなる（20 万文字で 2 秒弱）。問題になったら、
+  文字列に長さと「ASCII だけか」を覚えさせるか、SRFI 135（不変なテキスト、O(1) の添字）の作りを中に入れる
+- 文字型は無いので、SRFI で文字（char）を受け渡す所は**一文字の文字列**にした
+
+**決めたこと（SRFI と JS がぶつかる所）**
+
+| 論点 | JS | SRFI | ConspireScript | 理由 |
+|---|---|---|---|---|
+| 見つからない | `-1` | `#f` | **`void`** | 利用者の決定（2026-12-14）。`find` / `parse` と揃う。戻り値の型が `Integer \| void` なので、静的検査が `is void` での確認を求める |
+| 添字の単位 | UTF-16 | 文字 | **コードポイント** | 前からの `length` / `s[i]` / `for` と同じ。`'🍣'.length` は 1 |
+| 範囲外・負の添字 | 丸める・後ろから数える | エラー | **エラー** | 黙って丸めない（厳格な真偽値と同じ考え）。後ろから取るのは `takeRight` / `dropRight` |
+| `at` | 負で後ろから、範囲外は `undefined` | – | **負で後ろから、範囲外は `void`** | `at` はそのための関数なので JS に合わせた。戻り値は `string \| void` |
+| `padStart` が長い文字列に | そのまま | 切り詰める | **そのまま** | 黙って文字を失わない。結果が 2^30 バイトを超える長さはエラー（`repeat` と同じ） |
+| `replace` | 最初の一つ | 範囲の置き換え | **最初の一つ**（全部は `replaceAll`） | 名前は JS なので意味も JS。前の `replace` は全部置き換えていたので**意味が変わった** |
+| 述語 | `includes` | `string-prefix?` | **`includes?` / `startsWith?`** | 述語は `?` で終わる言語の約束 |
+| 文字を調べる関数 | – | `string-index` / `string-count` / `string-trim` が述語を受け取る | **`findIndex` / `count` / `trim(s, pred)`** | SRFI の述語を受け取る形を、JS の名前に載せた |
+| `map` の関数の戻り値 | – | 文字 | **文字列**（一文字でなくてよい） | 文字型が無いので |
+| `concat` / `fromCodePoint` | 何でも文字列にする | 文字列・文字だけ | **String / Integer 以外はエラー** | 暗黙の変換をしない |
+
+**関数の一覧**（`s.f(...)` でも `f(s, ...)` でも呼べる。`[ ]` は省ける引数）
+
+| 種類 | 関数 | SRFI 152 での名前 |
+|---|---|---|
+| 長さ・一文字 | `length`、`empty?`、`s[i]`、`at(i)`、`codePointAt(i)`、`String.fromCodePoint(n, ...)`、`chars`、`codePoints` | `string-length`、`string-null?`、`string-ref`、`string->list` |
+| 部分 | `slice(start[, end])`、`take(n)`、`drop(n)`、`takeRight(n)`、`dropRight(n)` | `substring`、`string-take` ほか |
+| 探す | `indexOf(t[, from])`、`lastIndexOf(t[, from])`、`includes?(t[, from])`、`contains?(t)`、`startsWith?(t[, pos])`、`endsWith?(t[, end])` | `string-contains` / `string-contains-right`、`string-prefix?` / `string-suffix?` |
+| 述語で探す | `findIndex(pred[, from])`、`findLastIndex(pred)`、`find(pred)`、`count(pred)`、`any?(pred)`、`all?(pred)` | `string-index`、`string-index-right`、`string-count`、`string-any`、`string-every` |
+| 一文字ずつ | `map(f)`、`filter(pred)`、`forEach(f)`、`reduce(init, f)` | `string-map`、`string-filter`、`string-for-each`、`string-fold` |
+| 作る | `concat(...)`、`repeat(n)`、`padStart(n[, fill])`、`padEnd(n[, fill])`、`trim([pred])`、`trimStart([pred])`、`trimEnd([pred])`、`toUpperCase`、`toLowerCase`、`reverse` | `string-append`、`string-pad` / `string-pad-right`、`string-trim` / `string-trim-right` / `string-trim-both`、`string-upcase`（R7RS）、`string-reverse`（SRFI 13） |
+| 置き換え・分割 | `replace(a, b)`、`replaceAll(a, b)`、`split(sep)`、`lines`、（リストの）`join(sep)` | `string-split`、`string-join` |
+
+- **名前を変えたもの**：`toUpper` / `toLower` は `toUpperCase` / `toLowerCase` にした（JS の名前に揃える。別名は残していない）
+- `contains?` は前からある名前なので残した（リストの `contains?` と揃う）。JS の名前は `includes?`
+- 比較は前から `<` などで書ける（コードポイント順。SRFI の `string<?` と同じ）
+- **入れていないもの**：`split` の `limit`（JS は結果を切り詰め、SRFI は分ける回数の上限で意味が違う）、
+  大文字小文字を無視した比較・`foldCase`、`localeCompare`、正規表現、`substring`（`slice` と引数の扱いが紛らわしい）
+
+**組み込みの戻り値の型**：`Method` に `ret`（候補の union）を足し、組み込みを足すときに書けるようにした（`add_typed`）。
+静的検査は、当てはまりうるメソッドが全部 `ret` を持っていればその union を戻り値の型にする。
+利用者が同じ名前のメソッドを自分の型に足しても、そのメソッドが当てはまらない呼び出しなら型は分かったまま。
+ただし、その総称関数に `:around` が一つでもあれば、戻り値を差し替えられるので戻り値の型は分からない扱いにする
+（アクセサのフィールドの型も同じ）。
+今のところ型を付けたのは文字列の関数だけ（`Integer.parse` の `Integer | void` などは、既存のプログラムを止め始めるので別に決める）。
+
+```js
+let i = s.indexOf('/');
+i + 1;                                   // C0014: `i` may be void here
+let rest = if i is void { s } else { s.slice(i + 1) };   // 通る
+```
 
 ## 既知の制限（M0）
 
@@ -273,6 +339,6 @@ union と相性が悪く、全部の式に型を付けようとすると誤検�
 ## 次の段階の候補
 
 1. 静的検査の続き（上の「まだ見ないもの」）
-2. 文字列処理の標準ライブラリ（dossier M0 の準備）
+2. ~~文字列処理の標準ライブラリ~~（2026-12-14、下の「文字列ライブラリ」）。dossier M0 の残りは HTML のエスケープと最小記法
 3. Wasm へのコンパイル（WasmGC + 末尾呼び出し）
 4. マクロの続き：`?`（0 か 1 回）、定義側の名前を指す完全な衛生、マクロのモジュール（import / export）

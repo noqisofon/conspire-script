@@ -685,6 +685,7 @@ impl Interp {
                     qualifier: qualifier.clone(),
                     imp: Imp::Closure(c),
                     line: *line,
+                    ret: None,
                 });
             }
             Stmt::Record {
@@ -730,6 +731,7 @@ impl Interp {
                         qualifier: Qualifier::Primary,
                         imp: Imp::Accessor(i),
                         line: *line,
+                        ret: None,
                     });
                 }
             }
