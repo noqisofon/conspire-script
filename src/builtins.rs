@@ -14,7 +14,7 @@ use num_traits::{One, Pow, Signed, ToPrimitive, Zero};
 use std::rc::Rc;
 
 fn add(it: &mut Interp, name: &str, specs: Vec<Spec>, variadic: bool, f: NativeFn) {
-    let g = match it.prelude.vars.borrow().get(name).map(|b| b.value.clone()) {
+    let g = match it.prelude.funcs.borrow().get(name).cloned() {
         Some(Value::Generic(g)) => Some(g),
         _ => None,
     };
@@ -25,7 +25,7 @@ fn add(it: &mut Interp, name: &str, specs: Vec<Spec>, variadic: bool, f: NativeF
             pure: false,
             line: 0,
         });
-        it.prelude.define(name, Value::Generic(g.clone()), false);
+        it.prelude.define_func(name, Value::Generic(g.clone()));
         g
     });
     g.methods.borrow_mut().push(Method {
@@ -716,7 +716,7 @@ pub fn install(it: &mut Interp) {
         },
     );
     add(it, "range", vec![integer.clone()], false, |it, a, line| {
-        let f = it.prelude.lookup("range").unwrap();
+        let f = it.prelude.lookup_func("range").unwrap();
         it.apply(f, vec![Value::Int(BigInt::zero()), a[0].clone()], line)
     });
 
