@@ -46,6 +46,23 @@ pub struct Interp {
     pub captured: Option<String>,
 }
 
+/// インタプリタを捨てたら、グローバルと prelude の表を空にしてから回収する。
+/// 表を空にすれば環境 ⇄ 関数の循環が切れるので、ほとんどは参照カウントで即座に解放され、
+/// 残った循環（リストやレコードの中のクロージャなど）も `collect` で片付く。
+/// 呼び出し側が `live::collect()` を呼ぶ必要はない
+impl Drop for Interp {
+    fn drop(&mut self) {
+        for env in [&self.globals, &self.prelude] {
+            // 借用を外してから捨てる（捨てる途中で自動回収が走ってもよいように）
+            let vars = std::mem::take(&mut *env.vars.borrow_mut());
+            let funcs = std::mem::take(&mut *env.funcs.borrow_mut());
+            drop(vars);
+            drop(funcs);
+        }
+        dumpster::unsync::collect();
+    }
+}
+
 fn builtin_type(name: &str, parent: Option<&Rc<TypeInfo>>) -> Rc<TypeInfo> {
     Rc::new(TypeInfo {
         name: name.to_string(),
@@ -87,6 +104,7 @@ impl Interp {
             float,
             function,
         };
+        crate::value::live::install_collect_condition();
         let prelude = Scope::new(None);
         let globals = Scope::new(Some(prelude.clone()));
         let mut it = Interp {
@@ -260,7 +278,7 @@ impl Interp {
         arity_ok && m.specs.iter().zip(args).all(|(s, v)| self.spec_matches(s, v))
     }
 
-    fn dispatch(&self, g: &Rc<Generic>, args: &[Value], line: u32) -> R<Plan> {
+    fn dispatch(&self, g: &Gc<Generic>, args: &[Value], line: u32) -> R<Plan> {
         let mut plan = Plan {
             arounds: vec![],
             befores: vec![],
@@ -309,7 +327,7 @@ impl Interp {
         Ok(plan)
     }
 
-    fn invoke(&mut self, m: &Method, args: Vec<Value>, next: Option<Rc<NextMethod>>, line: u32) -> R<Value> {
+    fn invoke(&mut self, m: &Method, args: Vec<Value>, next: Option<Gc<NextMethod>>, line: u32) -> R<Value> {
         match &m.imp {
             Imp::Closure(c) => self.call_closure(c.clone(), args, next, line),
             Imp::Native(f) => f(self, &args, line),
@@ -320,7 +338,7 @@ impl Interp {
         }
     }
 
-    fn call_closure(&mut self, c: Rc<Closure>, args: Vec<Value>, next: Option<Rc<NextMethod>>, line: u32) -> R<Value> {
+    fn call_closure(&mut self, c: Gc<Closure>, args: Vec<Value>, next: Option<Gc<NextMethod>>, line: u32) -> R<Value> {
         let env = self.bind_params(&c, args, line, next)?;
         match self.eval_t(&c.body, &env)? {
             Flow::Value(v) => Ok(v),
@@ -331,7 +349,7 @@ impl Interp {
     /// before / after / around 付きの呼び出し（CLOS の標準メソッド結合）
     fn run_next(&mut self, ctx: &NextMethod, args: Vec<Value>, line: u32) -> R<Value> {
         if let Some((first, rest)) = ctx.arounds.split_first() {
-            let next = Rc::new(NextMethod {
+            let next = Gc::new(NextMethod {
                 generic: ctx.generic.clone(),
                 args: args.clone(),
                 arounds: rest.to_vec(),
@@ -356,7 +374,7 @@ impl Interp {
         let next = if rest.is_empty() {
             None
         } else {
-            Some(Rc::new(NextMethod {
+            Some(Gc::new(NextMethod {
                 generic: ctx.generic.clone(),
                 args: args.clone(),
                 arounds: vec![],
@@ -372,7 +390,7 @@ impl Interp {
         Ok(result)
     }
 
-    fn bind_params(&mut self, c: &Closure, args: Vec<Value>, line: u32, next: Option<Rc<NextMethod>>) -> R<Env> {
+    fn bind_params(&mut self, c: &Closure, args: Vec<Value>, line: u32, next: Option<Gc<NextMethod>>) -> R<Env> {
         if args.len() != c.params.len() {
             return Err(Diagnostic::runtime(
                 format!(
@@ -410,7 +428,7 @@ impl Interp {
 
     /// 呼び出し。末尾呼び出しはここで回る。
     pub fn apply(&mut self, mut f: Value, mut args: Vec<Value>, mut line: u32) -> R<Value> {
-        let mut next: Option<Rc<NextMethod>> = None;
+        let mut next: Option<Gc<NextMethod>> = None;
         loop {
             match f {
                 Value::Closure(c) => {
@@ -431,7 +449,7 @@ impl Interp {
                         match first.imp {
                             Imp::Closure(c) => {
                                 if plan.primaries.len() > 1 {
-                                    next = Some(Rc::new(NextMethod {
+                                    next = Some(Gc::new(NextMethod {
                                         generic: g.clone(),
                                         args: args.clone(),
                                         arounds: vec![],
@@ -485,7 +503,7 @@ impl Interp {
     /// method / generic / record のアクセサを定義するとき、足す先の総称関数を探す。
     /// 関数の名前空間だけを見るので、同じ名前の変数とはぶつからない。
     /// 一番近い総称関数を再利用し、function ならエラーにする（黙って置き換えない）。
-    fn lookup_generic_for_def(&self, name: &str, env: &Env, line: u32, pure: bool) -> R<Rc<Generic>> {
+    fn lookup_generic_for_def(&self, name: &str, env: &Env, line: u32, pure: bool) -> R<Gc<Generic>> {
         match env.lookup_func(name) {
             Some(Value::Generic(g)) => Ok(g),
             Some(Value::Closure(_)) => Err(Diagnostic::runtime(
@@ -500,7 +518,7 @@ impl Interp {
                 line,
             )),
             None => {
-                let g = Rc::new(Generic {
+                let g = Gc::new(Generic {
                     name: name.to_string(),
                     methods: Default::default(),
                     pure,
@@ -520,7 +538,7 @@ impl Interp {
         env: &Env,
         line: u32,
         check: bool,
-    ) -> R<Rc<Closure>> {
+    ) -> R<Gc<Closure>> {
         let checks = if check && params.iter().any(|p| !matches!(p.ty, TypeExpr::Any)) {
             params
                 .iter()
@@ -529,7 +547,8 @@ impl Interp {
         } else {
             vec![]
         };
-        Ok(Rc::new(Closure {
+        crate::value::live::inc(&crate::value::live::CLOSURES);
+        Ok(Gc::new(Closure {
             name: name.to_string(),
             params: params.to_vec(),
             body: body.clone(),
@@ -841,7 +860,7 @@ impl Interp {
                     }
                 }
                 if let Some(r) = rest {
-                    binds.push((r.clone(), Value::List(Rc::new(xs[items.len()..].to_vec()))));
+                    binds.push((r.clone(), Value::list(xs[items.len()..].to_vec())));
                 }
                 true
             }
@@ -869,7 +888,7 @@ impl Interp {
             ExprKind::Ident(n) => env
                 .lookup(n)
                 .ok_or_else(|| Diagnostic::runtime(format!("`{}` は定義されていません", n), e.line))?,
-            ExprKind::List(items) => Value::List(Rc::new(self.eval_args(items, env)?)),
+            ExprKind::List(items) => Value::list(self.eval_args(items, env)?),
             ExprKind::RecordLit { name, fields } => {
                 let ty = self.resolve_type(name, env, e.line)?;
                 let names = ty.fields.clone().ok_or_else(|| {
@@ -891,7 +910,7 @@ impl Interp {
                         Diagnostic::runtime(format!("{} のフィールド `{}` がありません", name, n), e.line)
                     })?);
                 }
-                Value::Record(Rc::new(Record { ty, values }))
+                Value::record(ty, values)
             }
             ExprKind::Unary { op, expr } => match op {
                 UnOp::Not => Value::Bool(!self.eval_bool(expr, env, "`!` の対象")?),
@@ -979,10 +998,7 @@ impl Interp {
                     })?;
                     values[i] = self.eval(fe, env)?;
                 }
-                Value::Record(Rc::new(Record {
-                    ty: r.ty.clone(),
-                    values,
-                }))
+                Value::record(r.ty.clone(), values)
             }
             ExprKind::Is { expr, pat } => {
                 let v = self.eval(expr, env)?;
@@ -1005,7 +1021,7 @@ impl Interp {
             ExprKind::For { var, iter, body } => {
                 let it = self.eval(iter, env)?;
                 let items: Vec<Value> = match it {
-                    Value::List(xs) => xs.as_ref().clone(),
+                    Value::List(xs) => xs.to_vec(),
                     Value::Str(s) => s.chars().map(|c| Value::str(&c.to_string())).collect(),
                     other => {
                         return Err(Diagnostic::runtime(
@@ -1099,9 +1115,9 @@ impl Interp {
                 Value::str(&s)
             }
             (List(x), List(y)) if op == BinOp::Add => {
-                let mut v = x.as_ref().clone();
+                let mut v = x.to_vec();
                 v.extend(y.iter().cloned());
-                List(Rc::new(v))
+                Value::list(v)
             }
             _ => {
                 let sym = match op {
