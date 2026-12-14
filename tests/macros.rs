@@ -178,7 +178,7 @@ fn errors_in_a_fragment_are_reported_as_they_are() {
 fn runaway_recursion_stops() {
     let (code, msg) = error("macro forever { {} => { forever } } forever;");
     assert_eq!(code, Code::Syntax);
-    assert!(msg.contains("展開が"), "{}", msg);
+    assert!(msg.contains("再帰が止まらない"), "{}", msg);
 }
 
 #[test]
@@ -256,4 +256,104 @@ fn corpse_class_errors_point_at_the_user_code() {
         Ok(_) => panic!("エラーを期待しました"),
         Err(d) => assert_eq!(d.line, 4, "{}", d.render_short("test.csp")),
     }
+}
+
+// ------------------------------------------------------- review regressions
+
+#[test]
+fn class_followed_by_a_line_starting_with_a_bracket() {
+    let src = "import corpse;\nclass A { }\n[1, 2].length;\n(3).toString();\nconsole.log('ok');";
+    assert_eq!(run(src), "ok\n");
+}
+
+#[test]
+fn deeply_recursive_expansion_is_an_error_not_a_crash() {
+    // 落ちずに、入れ子の上限のエラーになる（パーサーは再帰下降なので、128 段ぶんのスタックは要る。
+    // デバッグビルドでは 1 段あたり数十 KB 使う）
+    let h = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| error("macro f { {} => { [f] } }\nconsole.log(f);"))
+        .unwrap();
+    let (code, msg) = h.join().expect("スタックがあふれました");
+    assert_eq!(code, Code::Syntax);
+    assert!(msg.contains("入れ子"), "{}", msg);
+}
+
+#[test]
+fn deeply_nested_calls_in_arguments_hit_the_depth_limit() {
+    let src = format!(
+        "macro w {{ {{ ($e:expr) }} => {{ [$e] }} }}\nconsole.log({}1{});",
+        "w(".repeat(200),
+        ")".repeat(200)
+    );
+    let h = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || error(&src))
+        .unwrap();
+    let (code, msg) = h.join().expect("スタックがあふれました");
+    assert_eq!(code, Code::Syntax);
+    assert!(msg.contains("入れ子"), "{}", msg);
+}
+
+#[test]
+fn definitions_inside_a_rejected_rule_do_not_leak() {
+    let (_, msg) = error(
+        "macro m { { ($b:block) end } => { 1 } ($b:block) => { 2 } }
+         console.log(m { macro zzz { {} => { 99 } } });
+         console.log(zzz);",
+    );
+    assert!(msg.contains("`zzz` は定義されていません"), "{}", msg);
+    // 採用された規則の中の定義は使える
+    assert_eq!(
+        run("macro m { ($b:block) => { $b } }
+             m { macro zzz { {} => { 99 } } }
+             console.log(zzz);"),
+        "99\n"
+    );
+}
+
+/// 深い入れ子のテストのスタック（CLI は 512MB で動かす）
+const STACK: usize = 64 * 1024 * 1024;
+
+#[test]
+fn nested_calls_do_not_blow_up() {
+    // 断片は一度だけ展開する。以前は 12 段で 10 万回を超えていた
+    let n = 100;
+    let src = format!(
+        "macro w {{ {{ ($e:expr, $f:expr) }} => {{ [$e, $f] }} {{ ($e:expr) }} => {{ [$e] }} }}\nconsole.log({}1{});",
+        "w(".repeat(n),
+        ")".repeat(n)
+    );
+    let out = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || run(&src))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(out.trim_end(), format!("{}1{}", "[".repeat(n), "]".repeat(n)));
+}
+
+#[test]
+fn many_calls_stay_fast() {
+    let mut src = String::from("macro unless { ($c:expr $b:block) => { if !$c $b } }\nlet! k = 0;\n");
+    for _ in 0..4000 {
+        src.push_str("unless k > 1000000 { k = k + 1; }\n");
+    }
+    src.push_str("console.log(k);");
+    let t = std::time::Instant::now();
+    assert_eq!(run(&src), "4000\n");
+    assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+}
+
+#[test]
+fn hygiene_marks_do_not_show_in_errors() {
+    let (code, msg) = error("macro m { {} => { let x = 1; x = 2; } }\nm;");
+    assert_eq!(code, Code::LetReassign);
+    assert!(msg.contains("`x`") && !msg.contains('·'), "{}", msg);
+}
+
+#[test]
+fn unbalanced_patterns_are_rejected() {
+    let (_, msg) = error("macro m { { ( $x:tt ] } => { $x } }");
+    assert!(msg.contains("括弧の対応"), "{}", msg);
 }

@@ -171,11 +171,11 @@ impl Diagnostic {
             line,
             col: 0,
             len: 0,
-            args: vec![msg.into()],
+            args: vec![crate::macros::strip_marks_in(&msg.into())],
         }
     }
     pub fn arg(mut self, a: &str) -> Self {
-        self.args.push(a.to_string());
+        self.args.push(crate::macros::strip_marks_in(a));
         self
     }
 

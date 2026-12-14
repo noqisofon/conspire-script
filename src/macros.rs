@@ -37,6 +37,22 @@ pub fn strip(s: &str) -> &str {
     }
 }
 
+/// 文章の中の印（`x·3` の `·3`）を消す。診断に印を見せないため
+pub fn strip_marks_in(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == MARK {
+            while chars.peek().is_some_and(|d| d.is_ascii_digit()) {
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn has_mark(s: &str) -> bool {
     s.contains(MARK)
 }
@@ -117,6 +133,10 @@ pub struct MacroTable {
 
 /// 一回の読み込みで展開してよい回数
 pub const MAX_EXPANSIONS: usize = 100_000;
+
+/// 展開の入れ子の深さの上限（Rust の recursion_limit と同じ 128）。
+/// パーサーは再帰下降なので、これがないと `[f]` に展開される `f` でスタックがあふれる
+pub const MAX_DEPTH: usize = 128;
 
 impl MacroTable {
     pub fn new() -> Rc<MacroTable> {
@@ -302,8 +322,39 @@ fn template_vars(ts: &[Tmpl], out: &mut Vec<(String, u32, u32)>) {
     }
 }
 
+fn matcher_balanced(ms: &[Matcher], stack: &mut Vec<Tok>) -> bool {
+    for m in ms {
+        match m {
+            Matcher::Tok(t) if is_open(t) => stack.push(t.clone()),
+            Matcher::Tok(t) if is_close(t) => {
+                let want = match t {
+                    Tok::RParen => Tok::LParen,
+                    Tok::RBrace => Tok::LBrace,
+                    _ => Tok::LBracket,
+                };
+                if stack.pop() != Some(want) {
+                    return false;
+                }
+            }
+            Matcher::Rep(inner, _, _) => {
+                let mut sub = Vec::new();
+                if !matcher_balanced(inner, &mut sub) || !sub.is_empty() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 /// 定義の時点で分かる間違いを見つける（テンプレートで知らない変数を使っている、など）
 pub fn check_rule(rule: &Rule) -> PResult<()> {
+    // パターンの括弧の対応が取れていれば、呼び出しの引数が外側の括弧を越えることはない
+    let mut stack = Vec::new();
+    if !matcher_balanced(&rule.matcher, &mut stack) || !stack.is_empty() {
+        return Err(Diagnostic::syntax("パターンの括弧の対応が取れていません", 0, 0));
+    }
     let mut vars = Vec::new();
     matcher_vars(&rule.matcher, &mut vars, 0);
     let mut seen = HashSet::new();

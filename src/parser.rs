@@ -8,11 +8,17 @@ use crate::ast::*;
 use crate::diag::{Code, Diagnostic};
 use crate::lexer::{Tok, Token};
 use crate::macros::{self, Binding, Bindings, Frag, MacroDef, MacroTable, Matcher, RepOp, Rule};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 pub struct Parser {
-    toks: Vec<Token>,
+    /// まだ読んでいないトークンを逆順に持つ（末尾が今の位置）。マクロの展開は今の位置で
+    /// トークンを置き換えるので、逆順なら置き換えが書き出しの長さぶんで済む
+    rest: Vec<Token>,
+    /// 今の位置（読み始めからの通し番号。展開のたびにずれる）
     pos: usize,
+    /// 読み終えたトークン（試し読みのときだけ。展開済みの断片として捕まえる）
+    consumed: Option<Vec<Token>>,
     macros: Rc<MacroTable>,
     /// マクロの展開で増えたトークンの数（元の列での位置を求めるのに使う）
     delta: isize,
@@ -20,9 +26,22 @@ pub struct Parser {
     splices: Vec<(usize, usize)>,
     /// 断片（`$x:expr` など）を読めなかったときのエラー。どの規則にも当てはまらないときに見せる
     frag_err: Option<Diagnostic>,
+    /// 試し読み（断片の長さを測る）中か。試し読みで定義したマクロは `local` にだけ入れる
+    trial: bool,
+    /// 試し読みで定義したマクロ。採用されなかった規則の中の定義を本物の表に残さない
+    local: HashMap<String, Rc<MacroDef>>,
+    /// 展開中の書き出しの終わりの位置（入れ子の深さを数える）
+    nest: Vec<usize>,
+    /// 試し読みを始めた時点での入れ子の深さ
+    base_depth: usize,
+    /// 一回の展開の中で測った断片（規則を変えても同じ場所は測り直さない）
+    frag_cache: HashMap<(usize, u8, bool), Option<Measured>>,
 }
 
 type PResult<T> = Result<T, Diagnostic>;
+
+/// 測った断片：元の列で何トークンぶんだったかと、展開を終えたトークン
+type Measured = (usize, Vec<Token>);
 
 pub fn parse_program(toks: Vec<Token>) -> PResult<Vec<Stmt>> {
     parse_program_with(toks, MacroTable::new())
@@ -76,32 +95,62 @@ fn capitalized(s: &str) -> bool {
 
 impl Parser {
     fn new(toks: Vec<Token>, macros: Rc<MacroTable>) -> Parser {
+        let mut rest = toks;
+        rest.reverse();
         Parser {
-            toks,
+            rest,
             pos: 0,
+            consumed: None,
             macros,
             delta: 0,
             splices: Vec::new(),
             frag_err: None,
+            trial: false,
+            local: HashMap::new(),
+            nest: Vec::new(),
+            base_depth: 0,
+            frag_cache: HashMap::new(),
         }
     }
 
+    /// 通し番号 j のトークン（j は今の位置より後ろ。Eof より先は Eof）
+    fn at(&self, j: usize) -> &Token {
+        let k = (j - self.pos).min(self.rest.len() - 1);
+        &self.rest[self.rest.len() - 1 - k]
+    }
+    /// Eof の通し番号
+    fn eof_index(&self) -> usize {
+        self.pos + self.rest.len() - 1
+    }
+    /// 通し番号 a..b のトークンのコピー
+    fn range(&self, a: usize, b: usize) -> Vec<Token> {
+        (a..b).map(|j| self.at(j).clone()).collect()
+    }
     fn peek(&self) -> &Tok {
-        &self.toks[self.pos].tok
+        &self.at(self.pos).tok
     }
     fn peek_at(&self, n: usize) -> &Tok {
-        let i = (self.pos + n).min(self.toks.len() - 1);
-        &self.toks[i].tok
+        &self.at(self.pos + n).tok
     }
     fn cur(&self) -> &Token {
-        &self.toks[self.pos]
+        self.at(self.pos)
     }
     fn advance(&mut self) -> Token {
-        let t = self.toks[self.pos].clone();
-        if self.pos < self.toks.len() - 1 {
+        if self.rest.len() > 1 {
+            let t = self.rest.pop().unwrap();
             self.pos += 1;
+            if let Some(c) = &mut self.consumed {
+                c.push(t.clone());
+            }
+            t
+        } else {
+            self.rest[0].clone()
         }
-        t
+    }
+    fn skip_to(&mut self, j: usize) {
+        while self.pos < j && self.rest.len() > 1 {
+            self.advance();
+        }
     }
     fn check(&self, t: &Tok) -> bool {
         self.peek() == t
@@ -788,13 +837,13 @@ impl Parser {
     fn is_arrow_ahead(&self) -> bool {
         let mut depth = 0;
         let mut i = self.pos;
-        while i < self.toks.len() {
-            match self.toks[i].tok {
+        while i <= self.eof_index() {
+            match self.at(i).tok {
                 Tok::LParen => depth += 1,
                 Tok::RParen => {
                     depth -= 1;
                     if depth == 0 {
-                        return matches!(self.toks.get(i + 1).map(|t| &t.tok), Some(Tok::Arrow));
+                        return self.at(i + 1).tok == Tok::Arrow;
                     }
                 }
                 Tok::Eof => return false,
@@ -1020,26 +1069,42 @@ fn tok_text(t: &Tok) -> &'static str {
 
 // ------------------------------------------------------------------ macros
 
+/// 断片の試し読みで、元の列から一度にコピーするトークンの数の初め
+const MEASURE_WINDOW: usize = 256;
+
 impl Parser {
-    /// 開いている括弧が閉じる位置（なければ Eof の位置）。マクロの引数はここを越えない
-    fn group_end(&self, from: usize) -> usize {
+    fn lookup_macro(&self, name: &str) -> Option<Rc<MacroDef>> {
+        self.local
+            .get(macros::strip(name))
+            .cloned()
+            .or_else(|| self.macros.get(name))
+    }
+
+    fn define_macro(&mut self, def: MacroDef) {
+        if self.trial {
+            self.local.insert(def.name.clone(), Rc::new(def));
+        } else {
+            self.macros.define(def);
+        }
+    }
+
+    /// 通し番号 start の開き括弧に対応する閉じ括弧（limit まで探す）
+    fn close_from(&self, start: usize, limit: usize) -> Option<usize> {
         let mut depth = 0usize;
-        let mut i = from;
-        while i < self.toks.len() {
-            let t = &self.toks[i].tok;
+        for j in start..=limit.min(self.eof_index()) {
+            let t = &self.at(j).tok;
             if macros::is_open(t) {
                 depth += 1;
             } else if macros::is_close(t) {
-                if depth == 0 {
-                    return i;
-                }
                 depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
             } else if *t == Tok::Eof {
-                return i;
+                return None;
             }
-            i += 1;
         }
-        self.toks.len() - 1
+        None
     }
 
     fn at_macro_def(&self) -> bool {
@@ -1064,15 +1129,15 @@ impl Parser {
                 return self.err("マクロの規則は `( パターン ) => { テンプレート }` と書きます");
             }
             let close = self.close_of_here()?;
-            let matcher = macros::parse_matcher(&self.toks[self.pos + 1..close])?;
-            self.pos = close + 1;
+            let matcher = macros::parse_matcher(&self.range(self.pos + 1, close))?;
+            self.skip_to(close + 1);
             self.expect(&Tok::Arrow, "`=>`")?;
             if !macros::is_open(self.peek()) {
                 return self.err("テンプレートは `{ ... }` で囲んでください");
             }
             let close = self.close_of_here()?;
-            let template = macros::parse_template(&self.toks[self.pos + 1..close])?;
-            self.pos = close + 1;
+            let template = macros::parse_template(&self.range(self.pos + 1, close))?;
+            self.skip_to(close + 1);
             let rule = Rule { matcher, template };
             macros::check_rule(&rule).map_err(|mut d| {
                 if d.line == 0 {
@@ -1090,7 +1155,7 @@ impl Parser {
                 t.col,
             ));
         }
-        self.macros.define(MacroDef {
+        self.define_macro(MacroDef {
             name,
             rules,
             line: t.line,
@@ -1099,7 +1164,7 @@ impl Parser {
     }
 
     fn close_of_here(&self) -> PResult<usize> {
-        match macros::matching_close(&self.toks, self.pos) {
+        match self.close_from(self.pos, usize::MAX) {
             Some(c) => Ok(c),
             None => self.err("括弧が閉じられていません"),
         }
@@ -1107,15 +1172,25 @@ impl Parser {
 
     /// `import corpse;`：corpse のマクロ（`class`）を読み込む
     fn load_corpse(&mut self) -> PResult<()> {
-        if self.macros.corpse_loaded.get() {
+        if self.macros.corpse_loaded.get() || (self.trial && self.local.contains_key("class")) {
             return Ok(());
         }
-        self.macros.corpse_loaded.set(true);
         let toks = crate::lexer::tokenize(macros::CORPSE_SRC)?;
         let mut p = Parser::new(toks, self.macros.clone());
+        p.trial = self.trial;
         let (stmts, tail) = p.block_body(true)?;
         debug_assert!(stmts.is_empty() && tail.is_none(), "corpse はマクロだけを定義する");
+        if self.trial {
+            self.local.extend(p.local);
+        } else {
+            self.macros.corpse_loaded.set(true);
+        }
         Ok(())
+    }
+
+    /// 今の位置で展開中の書き出しの入れ子の深さ
+    fn depth_at(&self, pos: usize) -> usize {
+        self.base_depth + self.nest.iter().filter(|&&e| e > pos).count()
     }
 
     /// 今の位置がマクロの呼び出しなら一回だけ展開して true を返す。
@@ -1128,12 +1203,25 @@ impl Parser {
         let Tok::Ident(name) = &t.tok else {
             return Ok(false);
         };
-        let Some(def) = self.macros.get(name) else {
+        let Some(def) = self.lookup_macro(name) else {
             if macros::strip(name) == "class" {
                 return Err(Diagnostic::new(Code::Class, t.line, t.col, 5));
             }
             return Ok(false);
         };
+        let pos = self.pos;
+        self.nest.retain(|&e| e > pos);
+        if self.depth_at(pos) >= macros::MAX_DEPTH {
+            return Err(Diagnostic::syntax(
+                &format!(
+                    "マクロの展開の入れ子が {} 段を超えました。`{}` の再帰が止まらないのかもしれません",
+                    macros::MAX_DEPTH,
+                    def.name
+                ),
+                t.line,
+                t.col,
+            ));
+        }
         let n = self.macros.expansions.get() + 1;
         self.macros.expansions.set(n);
         if n > macros::MAX_EXPANSIONS {
@@ -1147,9 +1235,13 @@ impl Parser {
                 t.col,
             ));
         }
-        let start = self.pos + 1;
-        let end = self.group_end(start);
+        let start = pos + 1;
+        // パターンの括弧は定義のときに対応を確かめてあり、`tt` も断片も対応の取れない閉じ括弧は
+        // 食べないので、引数が呼び出しを囲む括弧の外に出ることはない。なので終わりを探して
+        // 残りを全部なめる必要はない（呼び出しが多いと二乗で遅くなる）
+        let end = self.eof_index();
         self.frag_err = None;
+        self.frag_cache.clear();
         let mut found = None;
         for rule in &def.rules {
             let mut binds = Bindings::new();
@@ -1159,6 +1251,7 @@ impl Parser {
                 break;
             }
         }
+        self.frag_cache.clear();
         let Some((rule, binds, stop)) = found else {
             if let Some(e) = self.frag_err.take() {
                 return Err(e);
@@ -1171,8 +1264,9 @@ impl Parser {
         };
         let mark = self.macros.fresh_mark();
         let mut out = macros::transcribe(&rule.template, &binds, mark, t.line, t.col)?;
+        let next = self.at(stop).clone();
         let continues = matches!(
-            self.toks[stop].tok,
+            next.tok,
             Tok::Plus
                 | Tok::Minus
                 | Tok::Star
@@ -1190,7 +1284,9 @@ impl Parser {
                 | Tok::Is
                 | Tok::With
         );
-        if in_expr || continues {
+        // `class A { }` の次の行が `[` や `(` で始まっても、続きの式とはみなさない
+        let ends_line = stop > start && self.at(stop - 1).tok == Tok::RBrace && next.line > self.at(stop - 1).line;
+        if in_expr || (continues && !ends_line) {
             let paren = |tok| Token {
                 tok,
                 line: t.line,
@@ -1199,10 +1295,9 @@ impl Parser {
             out.insert(0, paren(Tok::LParen));
             out.push(paren(Tok::RParen));
         }
-        let (removed, added) = (stop - self.pos, out.len());
+        let (removed, added) = (stop - pos, out.len());
         // 書き出しの範囲を覚える。もう通り過ぎた範囲は捨てる。前の書き出しの中で
         // 展開したら、新しい範囲は前の範囲に含まれるので、前の範囲を伸び縮みさせるだけでよい
-        let pos = self.pos;
         self.splices.retain(|&(s, m)| s + m > pos);
         let mut inside = false;
         for (s, m) in self.splices.iter_mut() {
@@ -1214,7 +1309,14 @@ impl Parser {
         if !inside {
             self.splices.push((pos, added));
         }
-        self.toks.splice(pos..stop, out);
+        for e in self.nest.iter_mut() {
+            *e = (*e + added).saturating_sub(removed);
+        }
+        self.nest.push(pos + added);
+        for _ in pos..stop {
+            self.rest.pop();
+        }
+        self.rest.extend(out.into_iter().rev());
         self.delta += added as isize - removed as isize;
         Ok(true)
     }
@@ -1224,7 +1326,7 @@ impl Parser {
         for (k, m) in ms.iter().enumerate() {
             match m {
                 Matcher::Tok(want) => {
-                    if *i < end && macros::tok_eq(&self.toks[*i].tok, want) {
+                    if *i < end && macros::tok_eq(&self.at(*i).tok, want) {
                         *i += 1;
                     } else {
                         return false;
@@ -1235,10 +1337,9 @@ impl Parser {
                         ms.get(k + 1),
                         Some(Matcher::Tok(Tok::LBrace)) | Some(Matcher::Frag(_, Frag::Block))
                     );
-                    let Some(n) = self.match_frag(*kind, *i, end, !next_is_block) else {
+                    let Some((n, toks)) = self.match_frag(*kind, *i, end, !next_is_block) else {
                         return false;
                     };
-                    let toks = self.toks[*i..*i + n].to_vec();
                     binds.insert(name.clone(), Binding::One(toks, *kind == Frag::Expr));
                     *i += n;
                 }
@@ -1248,7 +1349,7 @@ impl Parser {
                         let save = *i;
                         if !iters.is_empty() {
                             if let Some(s) = sep {
-                                if *i < end && macros::tok_eq(&self.toks[*i].tok, s) {
+                                if *i < end && macros::tok_eq(&self.at(*i).tok, s) {
                                     *i += 1;
                                 } else {
                                     break;
@@ -1273,61 +1374,95 @@ impl Parser {
         true
     }
 
-    /// 断片が toks[i..end] の頭から何トークンぶん当てはまるか
-    fn match_frag(&mut self, kind: Frag, i: usize, end: usize, allow_rec: bool) -> Option<usize> {
+    /// 断片が toks[i..end] の頭から何トークンぶん当てはまるかと、捕まえるトークン
+    fn match_frag(&mut self, kind: Frag, i: usize, end: usize, allow_rec: bool) -> Option<Measured> {
         if i >= end {
             return None;
         }
-        let t = &self.toks[i].tok;
-        match kind {
+        let t = &self.at(i).tok;
+        let n = match kind {
             Frag::Ident => matches!(t, Tok::Ident(_)).then_some(1),
             Frag::Literal => match t {
                 Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::True | Tok::False | Tok::Void => Some(1),
-                Tok::Minus if i + 1 < end && matches!(self.toks[i + 1].tok, Tok::Int(_) | Tok::Float(_)) => Some(2),
+                Tok::Minus if i + 1 < end && matches!(self.at(i + 1).tok, Tok::Int(_) | Tok::Float(_)) => Some(2),
                 _ => None,
             },
             Frag::Tt => {
                 if macros::is_open(t) {
-                    macros::matching_close(&self.toks[..end + 1], i).map(|c| c - i + 1)
+                    self.close_from(i, end).map(|c| c - i + 1)
                 } else if macros::is_close(t) || *t == Tok::Eof {
                     None
                 } else {
                     Some(1)
                 }
             }
-            Frag::Expr | Frag::Type | Frag::Block => self.measure(kind, i, end, allow_rec),
-        }
+            Frag::Expr | Frag::Type | Frag::Block => {
+                let key = (i, kind as u8, allow_rec);
+                if let Some(hit) = self.frag_cache.get(&key) {
+                    return hit.clone();
+                }
+                let r = self.measure(kind, i, end, allow_rec);
+                self.frag_cache.insert(key, r.clone());
+                return r;
+            }
+        }?;
+        Some((n, self.range(i, i + n)))
     }
 
-    /// 式・型・ブロックを読んでみて、元の列で何トークンぶんだったかを返す。
-    /// 中のマクロも展開しながら読むが、結果は捨てる（書き出した後でもう一度読む）
-    fn measure(&mut self, kind: Frag, i: usize, end: usize, allow_rec: bool) -> Option<usize> {
-        let mut toks = self.toks[i..end].to_vec();
-        let eof = self.toks[end].clone();
-        toks.push(Token {
-            tok: Tok::Eof,
-            line: eof.line,
-            col: eof.col,
-        });
-        let mut sub = Parser::new(toks, self.macros.clone());
-        let r = match kind {
-            Frag::Expr => sub.expr_with(allow_rec).map(|_| ()),
-            Frag::Type => sub.type_expr().map(|_| ()),
-            Frag::Block => sub.block().map(|_| ()),
-            _ => unreachable!(),
-        };
-        if let Err(e) = r {
-            if self.frag_err.is_none() {
-                self.frag_err = Some(e);
+    /// 式・型・ブロックを読んでみて、元の列で何トークンぶんだったかと、
+    /// 中のマクロを展開し終えたトークンを返す。展開済みのトークンを捕まえるので、
+    /// 書き出した後で読み直しても中のマクロをもう一度展開することはない
+    ///
+    /// 残りのトークンを全部コピーすると呼び出しが多いときに二乗で遅くなるので、
+    /// まず窓のぶんだけコピーして読み、窓の端まで読んでしまったら（窓で切れたかもしれないので）残り全部で読み直す
+    fn measure(&mut self, kind: Frag, i: usize, end: usize, allow_rec: bool) -> Option<Measured> {
+        let mut window = MEASURE_WINDOW;
+        loop {
+            let stop_at = end.min(i + window);
+            let truncated = stop_at < end;
+            let mut toks = self.range(i, stop_at);
+            let eof = self.at(stop_at);
+            toks.push(Token {
+                tok: Tok::Eof,
+                line: eof.line,
+                col: eof.col,
+            });
+            let mut sub = Parser::new(toks, self.macros.clone());
+            sub.trial = true;
+            sub.consumed = Some(Vec::new());
+            sub.local = self.local.clone();
+            // マクロの引数の中なので一段深い
+            sub.base_depth = self.depth_at(i) + 1;
+            let r = match kind {
+                Frag::Expr => sub.expr_with(allow_rec).map(|_| ()),
+                Frag::Type => sub.type_expr().map(|_| ()),
+                Frag::Block => sub.block().map(|_| ()),
+                _ => unreachable!(),
+            };
+            // 窓の端の近くまで読んだか、読めなかったなら、窓で切れたせいかもしれない
+            let near_edge = sub.rest.len() <= 8;
+            if truncated && (r.is_err() || near_edge) {
+                // 二度目は残り全部を読む（何度も読み直すと、入れ子のマクロの展開が掛け算で増える）
+                window = end - i;
+                continue;
             }
-            return None;
+            if let Err(e) = r {
+                // 入れ子の上限は「規則に当てはまらない」で隠さず、そのまま見せる
+                if self.frag_err.is_none() || e.args.first().is_some_and(|a| a.contains("入れ子")) {
+                    self.frag_err = Some(e);
+                }
+                return None;
+            }
+            let stop = sub.pos;
+            // 中のマクロの書き出しの途中で終わったら、元の列での位置が決まらない
+            if sub.splices.iter().any(|&(s, m)| s < stop && stop < s + m) {
+                return None;
+            }
+            let raw = stop as isize - sub.delta;
+            if raw <= 0 {
+                return None;
+            }
+            return Some((raw as usize, sub.consumed.take().unwrap()));
         }
-        let stop = sub.pos;
-        // 中のマクロの書き出しの途中で終わったら、元の列での位置が決まらない
-        if sub.splices.iter().any(|&(s, m)| s < stop && stop < s + m) {
-            return None;
-        }
-        let raw = stop as isize - sub.delta;
-        (raw > 0).then_some(raw as usize)
     }
 }
