@@ -1,0 +1,16 @@
+// dossier の最小記法のお試し。モジュールが入るまでは連結して動かす：
+//
+//   cat examples/dossier/dossier.csp examples/dossier/demo.csp \
+//     | conspire /dev/stdin
+
+let page = '# ぴよの調書
+
+ぴよは **壁** にぶつかった。
+詳しくは [[事件簿]] と [[壁の記録|壁]] を見よ。
+
+## 証拠
+- 羽根 <一枚>
+- [[現場 写真]]
+- **[[目撃者|目撃証言]]**';
+
+console.log(wikiToHtml(page));

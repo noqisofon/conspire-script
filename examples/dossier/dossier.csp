@@ -1,0 +1,225 @@
+// dossier（調書）：docs/design.md の「最初の Web アプリ」のミニ Wiki の部品。
+// HTML のエスケープと、dossier の最小記法から HTML への変換。
+//
+//   escapeHtml('<a href="x">')  // => '&lt;a href=&quot;x&quot;&gt;'
+//   percentEncode('ぴよ 1')      // => '%E3%81%B4%E3%82%88%201'
+//   wikiToHtml(src)              // リンクは /wiki/ページ名
+//   wikiToHtml(src, '/p/')       // リンクの前置きを変える
+//
+// モジュールがまだ無いので、使う側のソースの前に連結して読み込む（tests/dossier.rs、demo.csp）。
+// モジュールが入ったら `import 'dossier';` で読み込み、escapeHtml / percentEncode / wikiToHtml を
+// export する。escapeHtml と percentEncode は標準ライブラリに移すかもしれない。
+//
+// ---- HTML
+//
+// - escapeHtml は本文にも属性値（" でも ' でも囲める）にも使える。& < > " ' の五つを置き換える
+// - percentEncode は URL の一部（パスの一区切りやクエリの値）に入れる文字列を UTF-8 の %XX にする。
+//   そのまま残すのは RFC 3986 の unreserved（英数字と - . _ ~）だけ。
+//   JS の encodeURIComponent より多めに符号化する（! ' ( ) * も %XX にする）
+//
+// ---- 記法（行ごと。行頭と行末の空白は無視する）
+//
+//   # 見出し / ## 見出し / ### 見出し   → <h1> / <h2> / <h3>（# の後ろに空白が要る）
+//   - 項目                               → <ul><li>…</li></ul>（続く行をまとめる）
+//   空行                                 → 段落の区切り
+//   それ以外                             → <p>（続く行は改行のまま一つの段落にまとめる）
+//
+//   行の中：
+//   [[ページ名]]          → <a href="/wiki/ページ名">ページ名</a>（ページ名は %XX にする）
+//   [[ページ名|表示]]     → <a href="/wiki/ページ名">表示</a>
+//   **強調**              → <strong>強調</strong>（中にリンクを書ける）
+//
+// - 閉じていない [[ や ** 、中身が空の ****、中に [[ を含む [[…]]、ページ名が空・. ・.. の [[…]]
+//   （[[]]、[[|表示]]、[[..]] など）は、そのまま文字として出す
+// - 強調を閉じる ** は、リンクの中のものを数えない（**[[2**8]]** は強調の中のリンク）
+// - ページ名は HTML に書き出すときに %XX にするだけで、ファイルのパスに使えるかは確かめない。
+//   保存する側（M1）で、復号したページ名を検査してからパスにすること（../ などに注意）
+// - それ以外の文字はすべて escapeHtml を通す。生の HTML は書けない
+
+// ---------------------------------------------------------------- HTML
+
+function escapeHtml(s: string) {
+  s.map(c =>
+    if eq?(c, '&') { '&amp;' }
+    else if eq?(c, '<') { '&lt;' }
+    else if eq?(c, '>') { '&gt;' }
+    else if eq?(c, '"') { '&quot;' }
+    else if eq?(c, "'") { '&#39;' }
+    else { c })
+}
+
+let hexDigits = '0123456789ABCDEF';
+
+// RFC 3986 の unreserved：A-Z a-z 0-9 - . _ ~
+function unreserved?(cp: Integer) {
+  (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57)
+    || eq?(cp, 45) || eq?(cp, 46) || eq?(cp, 95) || eq?(cp, 126)
+}
+
+// コードポイント一つを UTF-8 のバイトの列にする
+function utf8Bytes(cp: Integer) {
+  if cp < 128 {
+    [cp]
+  } else if cp < 2048 {
+    [192 + quotient(cp, 64), 128 + modulo(cp, 64)]
+  } else if cp < 65536 {
+    [224 + quotient(cp, 4096), 128 + modulo(quotient(cp, 64), 64), 128 + modulo(cp, 64)]
+  } else {
+    [240 + quotient(cp, 262144), 128 + modulo(quotient(cp, 4096), 64),
+     128 + modulo(quotient(cp, 64), 64), 128 + modulo(cp, 64)]
+  }
+}
+
+function percentByte(b: Integer) {
+  '%' + hexDigits[quotient(b, 16)] + hexDigits[modulo(b, 16)]
+}
+
+function percentEncode(s: string) {
+  s.codePoints
+    .map(cp => if unreserved?(cp) { String.fromCodePoint(cp) }
+               else { utf8Bytes(cp).map(percentByte).join('') })
+    .join('')
+}
+
+// ---------------------------------------------------------------- 行の中
+
+// [[ … ]] の中身からページ名を取り出す（| の前。前後の空白は除く）
+function linkTarget(body: string) {
+  let bar = body.indexOf('|');
+  if bar is void { body.trim() } else { body.take(bar).trim() }
+}
+
+// ページ名として使えるか。空と、URL のパスで特別な意味を持つ . / .. は使えない
+function pageName?(t: string) {
+  !t.empty? && !eq?(t, '.') && !eq?(t, '..')
+}
+
+// s の l 文字目の [[ がリンクとして読めるなら、閉じる ]] の位置。読めなければ void
+function linkClose(s: string, l: Integer) {
+  let close = s.indexOf(']]', l + 2);
+  if close is void {
+    void
+  } else {
+    let body = s.slice(l + 2, close);
+    if body.includes?('[[') || !pageName?(linkTarget(body)) { void } else { close }
+  }
+}
+
+function linkHtml(body: string, base: string) {
+  let target = linkTarget(body);
+  let bar = body.indexOf('|');
+  let label = if bar is void { target } else { body.drop(bar + 1).trim() };
+  let label = if label.empty? { target } else { label };
+  '<a href="' + escapeHtml(base + percentEncode(target)) + '">' + escapeHtml(label) + '</a>'
+}
+
+// s を先頭から読み、できた HTML を acc に足していく（末尾呼び出しなので長い行でも伸びない）
+function inline(s: string, base: string, acc: string) {
+  let l = s.indexOf('[[');
+  let b = s.indexOf('**');
+  if l is void {
+    if b is void { acc + escapeHtml(s) } else { strong(s, b, base, acc) }
+  } else if b is void {
+    link(s, l, base, acc)
+  } else if l < b {
+    link(s, l, base, acc)
+  } else {
+    strong(s, b, base, acc)
+  }
+}
+
+// s の l 文字目から [[ が始まる
+function link(s: string, l: Integer, base: string, acc: string) {
+  let before = acc + escapeHtml(s.take(l));
+  let close = linkClose(s, l);
+  if close is void {
+    inline(s.drop(l + 2), base, before + '[[')
+  } else {
+    inline(s.drop(close + 2), base, before + linkHtml(s.slice(l + 2, close), base))
+  }
+}
+
+// from 文字目から後ろで、強調を閉じる ** の位置。リンクの中の ** は飛ばす
+function strongClose(s: string, from: Integer) {
+  let b = s.indexOf('**', from);
+  let l = s.indexOf('[[', from);
+  if b is void {
+    void
+  } else if l is void {
+    b
+  } else if b < l {
+    b
+  } else {
+    let close = linkClose(s, l);
+    if close is void { strongClose(s, l + 2) } else { strongClose(s, close + 2) }
+  }
+}
+
+// s の b 文字目から ** が始まる
+function strong(s: string, b: Integer, base: string, acc: string) {
+  let before = acc + escapeHtml(s.take(b));
+  let close = strongClose(s, b + 2);
+  if close is void {
+    inline(s.drop(b + 2), base, before + '**')
+  } else if eq?(close, b + 2) {
+    inline(s.drop(b + 4), base, before + '****')
+  } else {
+    let inner = inline(s.slice(b + 2, close), base, '');
+    inline(s.drop(close + 2), base, before + '<strong>' + inner + '</strong>')
+  }
+}
+
+function inlineHtml(s: string, base: string) { inline(s, base, '') }
+
+// ---------------------------------------------------------------- 行ごと
+
+// 見出しなら 1〜3 の段、そうでなければ void
+function headingLevel(t: string) {
+  let n = t.findIndex(c => !eq?(c, '#'));
+  if n is void { void }
+  else if n >= 1 && n <= 3 && eq?(t[n], ' ') { n }
+  else { void }
+}
+
+function paragraphHtml(lines, base: string) {
+  '<p>' + lines.map(t => inlineHtml(t, base)).join('\n') + '</p>'
+}
+
+function listHtml(items, base: string) {
+  '<ul>\n' + items.map(t => '<li>' + inlineHtml(t, base) + '</li>').join('\n') + '\n</ul>'
+}
+
+generic wikiToHtml(src);
+
+method wikiToHtml(src: string, base: string) {
+  let! blocks = [];
+  let! para = [];
+  let! items = [];
+  for line in src.lines {
+    let t = line.trim();
+    let level = headingLevel(t);
+    let item? = t.startsWith?('- ') || eq?(t, '-');
+    // 今の行と種類の違う、溜めていたものを書き出す
+    if !para.empty? && (t.empty? || !(level is void) || item?) {
+      blocks = blocks.push(paragraphHtml(para, base));
+      para = [];
+    }
+    if !items.empty? && !item? {
+      blocks = blocks.push(listHtml(items, base));
+      items = [];
+    }
+    if level is void {
+      if item? { items = items.push(t.drop(1).trim()); }
+      else if !t.empty? { para = para.push(t); }
+    } else {
+      let tag = 'h' + level.toString();
+      let text = inlineHtml(t.drop(level).trim(), base);
+      blocks = blocks.push('<' + tag + '>' + text + '</' + tag + '>');
+    }
+  }
+  if !para.empty? { blocks = blocks.push(paragraphHtml(para, base)); }
+  if !items.empty? { blocks = blocks.push(listHtml(items, base)); }
+  blocks.join('\n')
+}
+
+method wikiToHtml(src: string) { wikiToHtml(src, '/wiki/') }
