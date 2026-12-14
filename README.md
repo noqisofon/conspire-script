@@ -35,6 +35,26 @@ let label = if eq?(piyo.name, 'ぴよ') { piyo.speak() } else { 'ぴよ…' };
 1 / 3 + 1 / 6;   // => 1/2
 ```
 
+## 処理系を動かす
+
+Rust（stable）が必要です。
+
+```sh
+cargo run -- examples/piyo.csp              # 実行
+cargo run -- --check=constable main.csp     # 巡査に詳しく事情を聞く
+cargo run -- --repl                         # conspire> で対話
+cargo run -- interrogate C0001              # エラー番号の説明
+cargo test
+```
+
+処理系そのものを Wasm（WASI）にもビルドできます。
+
+```sh
+cargo build --release --target wasm32-wasip1
+```
+
+いま動く範囲は [処理系の実装メモ](docs/implementation.md) を見てください。
+
 ## 登場人物
 
 | 名前 | 意味 | 役割 |
@@ -51,6 +71,7 @@ let label = if eq?(piyo.name, 'ぴよ') { piyo.speak() } else { 'ぴよ…' };
 ## ドキュメント
 
 - [設計メモ](docs/design.md)
+- [処理系の実装メモ（M0）](docs/implementation.md)
 
 ## ライセンス
 
