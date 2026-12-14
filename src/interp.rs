@@ -20,6 +20,19 @@ pub enum Flow {
     Tail(Value, Vec<Value>, u32),
 }
 
+impl Types {
+    /// 予約された型の名前（パーサが別名を正式名に直した後の String / Integer / Boolean / Float）
+    pub fn reserved(&self, name: &str) -> Option<Rc<TypeInfo>> {
+        match name {
+            "String" => Some(self.string.clone()),
+            "Integer" => Some(self.integer.clone()),
+            "Boolean" => Some(self.boolean.clone()),
+            "Float" => Some(self.float.clone()),
+            _ => None,
+        }
+    }
+}
+
 pub struct Types {
     pub any: Rc<TypeInfo>,
     pub number: Rc<TypeInfo>,
@@ -203,11 +216,41 @@ impl Interp {
     }
 
     fn resolve_type(&self, name: &str, env: &Env, line: u32) -> R<Rc<TypeInfo>> {
+        // 予約された型の名前は、同名の変数があっても組み込みの型として読む
+        if let Some(t) = self.types.reserved(name) {
+            return Ok(t);
+        }
         match env.lookup(name) {
             Some(Value::Type(t)) => Ok(t),
             Some(_) => Err(Diagnostic::runtime(format!("`{}` は型ではありません", name), line)),
-            None => Err(Diagnostic::runtime(format!("`{}` という型はありません", name), line)),
+            None => {
+                let mut msg = format!("`{}` という型はありません", name);
+                if let Some(c) = self.case_insensitive_type(name, env) {
+                    msg.push_str(&format!("。`{}` を意図していましたか？", c));
+                }
+                Err(Diagnostic::runtime(msg, line))
+            }
         }
+    }
+
+    /// 大文字・小文字だけ違う型の名前（`number` → `Number`、`piyo` → `Piyo`）を探す
+    fn case_insensitive_type(&self, name: &str, env: &Env) -> Option<String> {
+        let mut cs = name.chars();
+        let first = cs.next()?;
+        let rest: String = cs.collect();
+        let cands = [
+            first.to_uppercase().collect::<String>() + &rest,
+            first.to_lowercase().collect::<String>() + &rest,
+        ];
+        cands.into_iter().filter(|c| c != name).find_map(|c| {
+            if self.types.reserved(&c).is_some() {
+                return Some(c);
+            }
+            match env.lookup(&c) {
+                Some(Value::Type(t)) => Some(t.name.clone()),
+                _ => None,
+            }
+        })
     }
 
     fn spec_of(&self, ty: &TypeExpr, env: &Env, line: u32) -> R<Spec> {

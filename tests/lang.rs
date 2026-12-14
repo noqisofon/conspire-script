@@ -113,9 +113,9 @@ fn let_shadowing_and_let_bang() {
     );
     assert_eq!(run("let! i = 0; while i < 5 { i = i + 1; } console.log(i);"), "5\n");
     fails_with("let n = 0; n = 1;", Code::LetReassign);
-    assert!(runtime_error("let h: string | void = 1;").contains("string | void"));
+    assert!(runtime_error("let h: String | void = 1;").contains("String | void"));
     assert_eq!(
-        run("let h: string | void = if false { 'x' }; console.log(h);"),
+        run("let h: String | void = if false { 'x' }; console.log(h);"),
         "void\n"
     );
 }
@@ -135,7 +135,7 @@ fn identifiers_with_question_and_bang() {
 #[test]
 fn records_accessors_and_with() {
     let src = "
-        record Piyo { name: string, size: Integer }
+        record Piyo { name: String, size: Integer }
         let p = Piyo { name: 'ぴよ', size: 1 };
         let q = p with { name: 'ぴよぴよ' };
         console.log(p.name, q.name, q.size, name(q));
@@ -168,9 +168,9 @@ fn uniform_access_lets_methods_replace_fields() {
 #[test]
 fn new_is_a_generic_function() {
     let src = "
-        record Piyo { name: string, size: Integer }
+        record Piyo { name: String, size: Integer }
         console.log(Piyo.new('a', 2));
-        method new(t: Type[Piyo], name: string) { Piyo { name: name, size: 1 } }
+        method new(t: Type[Piyo], name: String) { Piyo { name: name, size: 1 } }
         console.log(Piyo.new('ぴよ'), new(Piyo, 'ぴ'));
     ";
     assert_eq!(
@@ -182,7 +182,7 @@ fn new_is_a_generic_function() {
 #[test]
 fn multiple_dispatch_picks_most_specific() {
     let src = "
-        record Bird { name: string }
+        record Bird { name: String }
         record Piyo : Bird { size: Integer }
         record Wall { }
         generic collide(a, b);
@@ -203,7 +203,7 @@ fn dispatch_on_builtin_types() {
         method describe(x: Integer) { 'integer' }
         method describe(x: Rational) { 'rational' }
         method describe(x: Number) { 'number' }
-        method describe(x: string) { 'string' }
+        method describe(x: String) { 'string' }
         method describe(x: void) { 'void' }
         console.log(describe(1), describe(1 / 2), describe(0.5), describe('s'), describe(void));
     ";
@@ -231,7 +231,7 @@ fn functions_cannot_be_extended() {
 #[test]
 fn method_combination() {
     let src = "
-        record Piyo { name: string }
+        record Piyo { name: String }
         method speak(p: Piyo) { console.log('primary'); 'ぴよ' }
         method speak :before (p: Piyo) { console.log('before'); }
         method speak :after (p: Piyo) { console.log('after'); }
@@ -249,7 +249,7 @@ fn method_combination() {
 #[test]
 fn call_next_method_walks_up() {
     let src = "
-        record Bird { name: string }
+        record Bird { name: String }
         record Piyo : Bird { }
         method speak(b: Bird) { 'ちゅん' }
         method speak(p: Piyo) { 'ぴよ/' + callNextMethod() }
@@ -261,7 +261,7 @@ fn call_next_method_walks_up() {
 #[test]
 fn pattern_matching_with_is() {
     let src = "
-        record Piyo { name: string, size: Integer }
+        record Piyo { name: String, size: Integer }
         let p = Piyo { name: 'ぴよ', size: 3 };
         if p is Piyo { name, size: s } { console.log(name, s); }
         if p is Piyo q { console.log(q.size); }
@@ -269,7 +269,7 @@ fn pattern_matching_with_is() {
         let h = if false { 'x' };
         if h is void { console.log('なかった'); } else { console.log(h.length); }
         let h2 = if true { 'xyz' };
-        if h2 is string s { console.log(s.length); }
+        if h2 is String s { console.log(s.length); }
         if [1, 2, 3] is [a, ...rest] { console.log(a, rest); }
         if [1, 2] is [a, b, c] { console.log('no'); } else { console.log('len'); }
         if p is Piyo { size: 3 } && p.name.length > 1 { console.log('both'); }
@@ -336,7 +336,7 @@ fn strings() {
 #[test]
 fn interrogate_vocabulary() {
     let src = "
-        record Piyo { name: string }
+        record Piyo { name: String }
         method speak(p: Piyo) { 'ぴよ' }
         console.log(Piyo { name: 'a' }.WHAT, 1.WHAT, speak.WHERE, Piyo.WHERE);
         console.log(speak.HOW);
@@ -360,7 +360,7 @@ fn const_is_an_alias_of_let() {
 #[test]
 fn member_access_skips_non_callable_variables() {
     let src = "
-        record P { name: string }
+        record P { name: String }
         let p = P { name: 'a' };
         let name = p.name;
         console.log(p.name, name);
@@ -447,12 +447,85 @@ fn generic_declaration_does_not_replace_a_function() {
 #[test]
 fn methods_can_be_added_to_an_accessor_hidden_by_a_variable() {
     let src = "
-        record P { name: string }
-        record Q { label: string }
+        record P { name: String }
+        record Q { label: String }
         let p = P { name: 'a' };
         let name = p.name;
         method name(q: Q) { q.label }
         console.log(name, p.name, Q { label: 'b' }.name);
     ";
     assert_eq!(run(src), "a a b\n");
+}
+
+#[test]
+fn lowercase_type_aliases() {
+    // 正式名は String / Integer / Boolean / Float。小文字の4つは別名として書ける
+    let src = "
+        method kind(x: string) { 'S' }
+        method kind(x: integer) { 'I' }
+        method kind(x: boolean) { 'B' }
+        method kind(x: float) { 'F' }
+        let s: string | void = 'a';
+        console.log(kind('a'), kind(1), kind(true), kind(0.5), s is string, 1 is integer, 0.5 is float);
+        console.log('a'.WHAT, 1.WHAT, true.WHAT, 0.5.WHAT, string, integer, boolean, float);
+    ";
+    assert_eq!(
+        run(src),
+        "S I B F true true true\nString Integer Boolean Float String Integer Boolean Float\n"
+    );
+    // 別名で書いても、エラー表示は正式名
+    let e = runtime_error("let h: string | void = 1;");
+    assert!(e.contains("String | void"), "{e}");
+    let e = runtime_error("method f(x: integer) { x } f('a');");
+    assert!(e.contains("`f(String)`"), "{e}");
+    // 小文字の別名はこの4つだけ
+    assert!(runtime_error("let n: number = 1;").contains("number"));
+}
+
+#[test]
+fn builtin_type_names_are_reserved_for_types() {
+    // 正式名も小文字の別名も、レコード名（corpse の class も）には使えない
+    for name in ["String", "Integer", "Boolean", "Float", "string", "integer", "boolean", "float"] {
+        fails_with(&format!("record {name} {{ a: Integer }}"), Code::Syntax);
+        fails_with(&format!("import corpse;\nclass {name} {{ a: Integer; }}"), Code::Syntax);
+    }
+    // ほかの組み込みの型は今まで通り
+    assert_eq!(run("record Piyo { a: Integer } console.log(Piyo { a: 1 }.a);"), "1\n");
+}
+
+#[test]
+fn variables_may_share_a_reserved_type_name() {
+    // 変数名には使える。値の位置では変数、型の位置では組み込みの型として読む
+    let src = "
+        let String = 1;
+        let string = 2;
+        let x: String = 'a';
+        let y: string | void = 'b';
+        function f(s: String) { s }
+        method g(s: string) { 'G' }
+        console.log(String, string, x, y, f('c'), g('d'), 'e' is String, 'e' is string);
+    ";
+    assert_eq!(run(src), "1 2 a b c G true true\n");
+    // 内側のスコープで同名の変数を作っても、注釈は組み込みの型のまま
+    let src = "
+        function h() { let Integer = 'not a type'; let n: Integer = 3; n }
+        console.log(h());
+    ";
+    assert_eq!(run(src), "3\n");
+    let e = runtime_error("let Boolean = 1; function k() { let b: Boolean = 'x'; b } k();");
+    assert!(e.contains("Boolean"), "{e}");
+}
+
+#[test]
+fn unknown_type_suggests_case_variant() {
+    // 小文字の別名は4つだけ。`number` は無いので、大文字・小文字だけ違う型を候補に出す
+    let e = runtime_error("let n: number = 1;");
+    assert!(e.contains("`number` という型はありません。`Number` を意図していましたか？"), "{e}");
+    let e = runtime_error("if 1 is number { 1 }");
+    assert!(e.contains("`Number` を意図していましたか？"), "{e}");
+    let e = runtime_error("record Piyo { a: Integer }\nlet p: piyo = 1;");
+    assert!(e.contains("`Piyo` を意図していましたか？"), "{e}");
+    // 綴りが違うものは候補を出さない
+    let e = runtime_error("let n: Str = 1;");
+    assert!(e.contains("`Str` という型はありません") && !e.contains("意図"), "{e}");
 }

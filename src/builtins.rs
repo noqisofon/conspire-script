@@ -186,10 +186,12 @@ pub fn install(it: &mut Interp) {
     ] {
         it.prelude.define(&tt.name, Value::Type(tt.clone()), false);
     }
-    // TypeScript 風の小文字の別名
+    // 小文字の別名は string / integer / boolean / float の4つだけ。正式名は String / Integer / Boolean / Float。
+    // 型の位置ではパーサが正式名に直す。ここは値として書いたとき（`string.WHO` など）のため
     it.prelude.define("string", Value::Type(ty.string.clone()), false);
+    it.prelude.define("integer", Value::Type(ty.integer.clone()), false);
     it.prelude.define("boolean", Value::Type(ty.boolean.clone()), false);
-    it.prelude.define("number", Value::Type(ty.number.clone()), false);
+    it.prelude.define("float", Value::Type(ty.float.clone()), false);
     it.prelude.define("console", Value::Console, false);
     it.prelude.define(
         "callNextMethod",

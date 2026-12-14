@@ -94,6 +94,27 @@ fn ends_with_block(e: &Expr) -> bool {
     )
 }
 
+/// 型の小文字の別名（`string` / `integer` / `boolean` / `float` の4つだけ）を正式名に直す。
+/// 型の位置では読んだ時点で正式名にするので、エラー表示や静的検査には正式名しか出ない。
+pub fn canonical_type_name(name: String) -> String {
+    match name.as_str() {
+        "string" => "String".into(),
+        "integer" => "Integer".into(),
+        "boolean" => "Boolean".into(),
+        "float" => "Float".into(),
+        _ => name,
+    }
+}
+
+/// 型の定義に使えない名前：別名のある組み込みの型の正式名と、その小文字の別名。
+/// 変数名には使える（型の位置では常に組み込みの型として読む）。
+pub fn is_reserved_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "String" | "Integer" | "Boolean" | "Float" | "string" | "integer" | "boolean" | "float"
+    )
+}
+
 fn capitalized(s: &str) -> bool {
     s.chars().next().map_or(false, |c| c.is_uppercase())
 }
@@ -409,6 +430,14 @@ impl Parser {
             }
             Tok::Record => {
                 self.advance();
+                if let Tok::Ident(n) = self.peek() {
+                    if is_reserved_type_name(n) {
+                        return self.err(&format!(
+                            "`{}` は組み込みの型の名前なので、レコード名には使えません（正式名 String / Integer / Boolean / Float と小文字の別名 string / integer / boolean / float は予約されています）",
+                            n
+                        ));
+                    }
+                }
                 let name = self.ident("レコード名")?;
                 let parent = if self.eat(&Tok::Colon) {
                     Some(self.ident("親のレコード名")?)
@@ -644,7 +673,7 @@ impl Parser {
         if self.eat(&Tok::Void) {
             return Ok(TypeExpr::Void);
         }
-        let name = self.ident("型の名前")?;
+        let name = canonical_type_name(self.ident("型の名前")?);
         if name == "_" {
             return Ok(TypeExpr::Any);
         }
@@ -664,7 +693,7 @@ impl Parser {
 
     // -------------------------------------------------------------- patterns
 
-    /// `is` の直後。素の名前は型として読む（`is string s`、`is Piyo`）。
+    /// `is` の直後。素の名前は型として読む（`is String s`、`is Piyo`）。
     fn pattern_top(&mut self) -> PResult<Pattern> {
         match self.peek().clone() {
             Tok::Ident(name) if name != "_" => {

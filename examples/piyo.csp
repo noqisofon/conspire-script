@@ -1,10 +1,10 @@
 // ConspireScript M0 のお試し
 
-record Bird { name: string }
+record Bird { name: String }
 record Piyo : Bird { size: Integer }
 record Wall { height: Integer }
 
-method new(t: Type[Piyo], name: string) {
+method new(t: Type[Piyo], name: String) {
   Piyo { name: name, size: 1 }
 }
 

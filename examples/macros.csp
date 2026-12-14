@@ -14,9 +14,9 @@ macro swap {
 record Bird { wings: Integer }
 
 class Piyo extends Bird {
-  name: string;
+  name: String;
   speak(self) { 'ぴよ！ わたしは' + self.name }
-  feed(self, food: string) { self.name + 'は' + food + 'を食べた' }
+  feed(self, food: String) { self.name + 'は' + food + 'を食べた' }
 }
 
 let piyo = Piyo { wings: 2, name: 'ぴーちゃん' };

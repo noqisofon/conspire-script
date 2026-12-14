@@ -156,7 +156,7 @@ impl Code {
                 "`class` は言語の中核ではなく、OOP ライブラリ corpse のマクロです。\n使うときはファイルの先頭で `import corpse;` してください。\ncorpse の `class` は `record` と `method` に展開されるので、直接そう書いてもかまいません。"
             }
             Code::MaybeVoid => {
-                "`{}` は void かもしれません。\n`else` のない `if` や `T | void` の値は、使う前に `is` で確かめてください。\n  if x is void { ... } else { x.length }\n  if x is string s { s.length }\n  x.orElse('なし')\n実行してみないと分からない場合は、`@unchecked(\"理由\")` を付けると実行時の検査に任せられます。"
+                "`{}` は void かもしれません。\n`else` のない `if` や `T | void` の値は、使う前に `is` で確かめてください。\n  if x is void { ... } else { x.length }\n  if x is String s { s.length }\n  x.orElse('なし')\n実行してみないと分からない場合は、`@unchecked(\"理由\")` を付けると実行時の検査に任せられます。"
             }
             Code::TypeMismatch => {
                 "`{}` は {} と宣言されていますが、ここでは {} です。\n型注釈は実行時にも確かめられるので、このままでは実行中に止まります。"

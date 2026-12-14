@@ -54,7 +54,7 @@ if eq?(foo, bar) {
 - `undefined` と `null` は統合・廃止
 
 ```js
-let hoge : string | void = if eq?(a, b) { 'ほげ' };
+let hoge : String | void = if eq?(a, b) { 'ほげ' };
 
 console.log(hoge.length);
 // コンパイルエラー: hoge は void かもしれない
@@ -66,10 +66,10 @@ console.log(hoge.length);
 if hoge is void {
   console.log('なかった');
 } else {
-  console.log(hoge.length);  // ここでは string
+  console.log(hoge.length);  // ここでは String
 }
 
-if hoge is string s {
+if hoge is String s {
   console.log(s.length);
 }
 ```
@@ -78,7 +78,7 @@ if hoge is string s {
 
 | 書き方 | 用途 | 例 |
 |---|---|---|
-| `is` | 型やパターンで判定する | `is void`、`is string s`、`is [x, ...rest]` |
+| `is` | 型やパターンで判定する | `is void`、`is String s`、`is [x, ...rest]` |
 | `?` 付きの述語 | 値の性質で判定する | `empty?(list)`、`even?(n)` |
 
 `instanceof` と `typeof` は廃止。
@@ -116,7 +116,7 @@ fact(30);        // 正確な整数値
   - `this` が存在しないので小石が一つ消える
 
 ```js
-record Piyo { name: string, size: Integer }
+record Piyo { name: String, size: Integer }
 
 generic describe(x);
 
@@ -147,7 +147,7 @@ method collide(a: Piyo, b: Wall) { 'ぴよっ' }
 | `is` | **問い**：「この型かな？」 | `if` の中のパターンマッチ |
 
 ```js
-let hoge: string = 'ほげ';
+let hoge: String = 'ほげ';
 method collide(a: Piyo, b: Wall) { ... }
 if x is Piyo p { ... }
 ```
@@ -188,12 +188,12 @@ import corpse;
 
 // これが
 class Piyo extends Bird {
-  name: string;
+  name: String;
   speak() { 'ぴよ！' }
 }
 
 // こう展開される
-record Piyo : Bird { name: string }
+record Piyo : Bird { name: String }
 method speak(self: Piyo) { 'ぴよ！' }
 ```
 
@@ -252,7 +252,7 @@ Lisp-2 としては自然な挙動だが、小石になりうる。将来 consta
 - `new` は誰でも上書きできる普通の総称関数なので、マジックが残らない
 
 ```js
-method new(t: Type[Piyo], name: string) {
+method new(t: Type[Piyo], name: String) {
   Piyo { name: name, size: 1 }
 }
 
@@ -275,7 +275,7 @@ let piyo = Piyo.new('ぴよ');   // new(Piyo, 'ぴよ') と同じ
 - `Type[Piyo]` は「Piyo のインスタンス」ではなく「Piyo という型そのもの」を表す（Julia の `Type{Piyo}`、CLOS の `eql` 特定子に相当）
 
 ```js
-method new(t: Type[Piyo], name: string) { ... }
+method new(t: Type[Piyo], name: String) { ... }
 let xs: List[Integer] = [1, 2, 3];
 ```
 

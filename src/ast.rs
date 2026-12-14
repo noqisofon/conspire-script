@@ -18,7 +18,7 @@ pub enum TypeExpr {
     Named(String),
     /// `Type[Piyo]` / `List[Integer]`
     Apply(String, Vec<TypeExpr>),
-    /// `string | void`
+    /// `String | void`
     Union(Vec<TypeExpr>),
     /// `void`
     Void,
