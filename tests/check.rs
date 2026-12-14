@@ -957,4 +957,52 @@ fn let_bang_narrowing_is_undone_where_it_can_change() {
         s.length;",
         Code::MaybeVoid,
     );
+    // レビュー（PR 12）で見つかったもの
+    // 1. 関数の中のブロックの let! は、ブロックの外の代入を隠さない
+    rejects(
+        "let! s: String | void = 'a';
+        let clear = () => { { let! s = 0; } s = void; };
+        if s is void { 0 } else { clear(); s.length };",
+        Code::MaybeVoid,
+    );
+    rejects(
+        "let! s: String | void = 'a';
+        function g(flag) { if flag { let! s = 1; } s = void; }
+        if s is void { 0 } else { g(true); s.length };",
+        Code::MaybeVoid,
+    );
+    // 関数の中で自分で let! したものへの代入は、外の s を崩さない
+    assert_eq!(
+        run("let! s: String | void = 'a';
+            let f = () => { let! s = 0; s = 1; };
+            if s is void { 0 } else { f(); console.log(s.length) };"),
+        "1\n"
+    );
+    // 2. && / || の右辺で代入したものには、左辺の絞り込みが効かない
+    rejects(
+        "let! s: String | void = 'a';
+        if !(s is void) && { s = void; true } { s.length; }",
+        Code::MaybeVoid,
+    );
+    rejects(
+        "let! s: String | void = 'a';
+        if s is void || { s = void; false } { 0 } else { s.length; }",
+        Code::MaybeVoid,
+    );
+    // 3. `is T s` の s と同じ名前の外の let! に else で代入する
+    rejects(
+        "let! s: String | void = 'a';
+        let v: Integer | String = 1;
+        if v is String s { 0 } else { s = void; };
+        s.length;",
+        Code::MaybeVoid,
+    );
+    // 4. ブロックで後から let! する名前に、その前で代入すると外の変数に入る
+    rejects(
+        "let! s: String | void = 'a';
+        { s = void; let! s = 1; }
+        s.length;",
+        Code::MaybeVoid,
+    );
+    rejects("let s = 'a'; { s = 'b'; let! s = 1; }", Code::LetReassign);
 }

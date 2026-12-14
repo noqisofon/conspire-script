@@ -855,14 +855,36 @@ impl<'a> Checker<'a> {
             Stmt::Assign { name, value, line, col } => {
                 let vt = self.expr(value);
                 let mut found: Option<Var> = None;
-                for f in self.frames.iter().rev() {
+                // ブロックの中で後から `let` する名前に、その前で代入すると、実行時は外の変数に入る。
+                // その一番内側のブロックの外で、外の変数を注釈の型に戻す
+                let mut later: Option<usize> = None;
+                for (i, f) in self.frames.iter().enumerate().rev() {
                     if let Some(v) = f.vars.get(name) {
                         found = Some(v.clone());
                         break;
                     }
-                    if f.declared.contains(name) {
+                    if f.declared.contains(name) && later.is_none() {
+                        later = Some(i);
+                    }
+                }
+                if let (Some(j), Some(v)) = (later, &found) {
+                    if v.mutable {
+                        let d = v.decl.clone().unwrap_or(Ty::Any);
+                        self.check_fits(&vt, &d, value, name);
+                        let outer = &mut self.frames[j - 1];
+                        outer.vars.insert(
+                            name.clone(),
+                            Var {
+                                ty: d.clone(),
+                                mutable: true,
+                                decl: Some(d),
+                            },
+                        );
+                        outer.assigned.insert(name.clone());
                         return vt.is_never();
                     }
+                } else if later.is_some() {
+                    return vt.is_never();
                 }
                 match found {
                     Some(v) if !v.mutable => {
@@ -1218,10 +1240,10 @@ impl<'a> Checker<'a> {
         }
         if !live.is_empty() {
             for n in names {
-                if bound.contains(&n) {
-                    continue;
-                }
                 let Some(v) = self.var(&n).cloned() else {
+                    if bound.contains(&n) {
+                        continue;
+                    }
                     // REPL の前の入力などの変数は、抜ける枝があるときだけ絞る
                     if live.len() == 1
                         && let Some(t) = live[0].vars.get(&n)
@@ -1233,7 +1255,13 @@ impl<'a> Checker<'a> {
                 };
                 let mut t: Option<Ty> = None;
                 for f in &live {
-                    let ft = f.vars.get(&n).map(|x| x.ty.clone()).unwrap_or_else(|| v.ty.clone());
+                    // then の `is T n` の n は別の変数なので、外の n は if の前の型のまま
+                    let own = if bound.contains(&n) && std::ptr::eq(*f, &then_frame) {
+                        None
+                    } else {
+                        f.vars.get(&n)
+                    };
+                    let ft = own.map(|x| x.ty.clone()).unwrap_or_else(|| v.ty.clone());
                     t = Some(match t {
                         None => ft,
                         Some(prev) => join(prev, ft),
@@ -1710,7 +1738,8 @@ impl<'a> Checker<'a> {
                 self.apply_facts(&lt);
                 let (rt, _) = self.cond_facts(r);
                 self.pop();
-                (merge_facts(lt, rt), vec![])
+                // 右辺で代入した let! には、左辺で分かったことはもう効かない
+                (merge_facts(without_assigned_in(lt, r), rt), vec![])
             }
             ExprKind::Or(l, r) => {
                 let (_, le) = self.cond_facts(l);
@@ -1718,7 +1747,7 @@ impl<'a> Checker<'a> {
                 self.apply_facts(&le);
                 let (_, re) = self.cond_facts(r);
                 self.pop();
-                (vec![], merge_facts(le, re))
+                (vec![], merge_facts(without_assigned_in(le, r), re))
             }
             _ => (vec![], vec![]),
         }
@@ -2219,8 +2248,9 @@ fn assigned_names(e: &Expr, out: &mut HashSet<String>) {
 /// 名前だけで見るので、同じ名前の別の変数も巻き込む（絞り込まない側に倒れる）
 struct ClosureAssigned<'c> {
     out: &'c mut HashSet<String>,
-    /// 関数ごとの、その関数の中で `let!` した名前（一番外側は関数ではないので積まない）
-    locals: Vec<HashSet<String>>,
+    /// 関数ごとの、ブロックごとの、そこで `let!` した名前（一番外側は関数ではないので積まない）。
+    /// ブロックを出たら、そのブロックの `let!` はもう見えない
+    locals: Vec<Vec<HashSet<String>>>,
 }
 
 impl ClosureAssigned<'_> {
@@ -2231,14 +2261,15 @@ impl ClosureAssigned<'_> {
                 name, mutable, value, ..
             } => {
                 self.expr(value);
-                if *mutable && let Some(top) = self.locals.last_mut() {
-                    top.insert(name.clone());
+                if *mutable && let Some(scope) = self.locals.last_mut().and_then(|f| f.last_mut()) {
+                    scope.insert(name.clone());
                 }
             }
             Stmt::Assign { name, value, .. } => {
                 self.expr(value);
-                if let Some(top) = self.locals.last()
-                    && !top.contains(name)
+                // 書いた所までに、この関数の中の今見えるブロックで let! していなければ、外の変数への代入
+                if let Some(f) = self.locals.last()
+                    && !f.iter().any(|scope| scope.contains(name))
                 {
                     self.out.insert(name.clone());
                 }
@@ -2247,25 +2278,42 @@ impl ClosureAssigned<'_> {
                 self.expr(recv);
                 self.expr(value);
             }
-            Stmt::Function { body, .. } | Stmt::Method { body, .. } => {
-                self.locals.push(HashSet::new());
-                self.expr(body);
-                self.locals.pop();
-            }
+            Stmt::Function { body, .. } | Stmt::Method { body, .. } => self.function(body),
             Stmt::Expr(e) => self.expr(e),
             Stmt::Generic { .. } | Stmt::Import { .. } | Stmt::Record { .. } => {}
         }
     }
-    fn expr(&mut self, e: &Expr) {
-        if let ExprKind::Lambda { body, .. } = &e.kind {
-            self.locals.push(HashSet::new());
-            self.expr(body);
-            self.locals.pop();
-            return;
-        }
-        walk_children(e, &mut |c| match c {
-            Child::S(s) => self.stmt(s),
-            Child::E(x) => self.expr(x),
-        });
+    fn function(&mut self, body: &Expr) {
+        self.locals.push(vec![HashSet::new()]);
+        self.expr(body);
+        self.locals.pop();
     }
+    fn expr(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Lambda { body, .. } => self.function(body),
+            ExprKind::Block(..) => {
+                if let Some(f) = self.locals.last_mut() {
+                    f.push(HashSet::new());
+                }
+                walk_children(e, &mut |c| match c {
+                    Child::S(s) => self.stmt(s),
+                    Child::E(x) => self.expr(x),
+                });
+                if let Some(f) = self.locals.last_mut() {
+                    f.pop();
+                }
+            }
+            _ => walk_children(e, &mut |c| match c {
+                Child::S(s) => self.stmt(s),
+                Child::E(x) => self.expr(x),
+            }),
+        }
+    }
+}
+
+/// 事実のうち、式 e の中で代入される名前についてのものを外す
+fn without_assigned_in(facts: Facts, e: &Expr) -> Facts {
+    let mut names = HashSet::new();
+    assigned_names(e, &mut names);
+    facts.into_iter().filter(|(n, _)| !names.contains(n)).collect()
 }
