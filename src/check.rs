@@ -313,8 +313,10 @@ impl<'a> Checker<'a> {
                 specs: m.specs.iter().map(|s| self.ty_of_spec(s)).collect(),
                 variadic: m.variadic,
                 // REPL で前に定義したレコードのアクセサは、フィールドの型が分からない
-                ret: match m.imp {
-                    Imp::Accessor(_) => Some(Ty::Any),
+                ret: match (&m.imp, &m.ret) {
+                    (Imp::Accessor(_), _) => Some(Ty::Any),
+                    // 組み込みの戻り値の型（`indexOf` の `Integer | void` など）
+                    (_, Some(specs)) => Some(specs.iter().map(|s| self.ty_of_spec(s)).reduce(join).unwrap_or(Ty::Any)),
                     _ => None,
                 },
             });

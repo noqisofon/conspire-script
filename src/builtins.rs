@@ -14,6 +14,18 @@ use num_traits::{One, Pow, Signed, ToPrimitive, Zero};
 use std::rc::Rc;
 
 fn add(it: &mut Interp, name: &str, specs: Vec<Spec>, variadic: bool, f: NativeFn) {
+    add_typed(it, name, specs, variadic, None, f)
+}
+
+/// 戻り値の型つきで組み込みのメソッドを足す。`ret` は静的検査が使う（候補の union）
+pub(crate) fn add_typed(
+    it: &mut Interp,
+    name: &str,
+    specs: Vec<Spec>,
+    variadic: bool,
+    ret: Option<Vec<Spec>>,
+    f: NativeFn,
+) {
     let g = match it.prelude.funcs.borrow().get(name).cloned() {
         Some(Value::Generic(g)) => Some(g),
         _ => None,
@@ -34,10 +46,11 @@ fn add(it: &mut Interp, name: &str, specs: Vec<Spec>, variadic: bool, f: NativeF
         qualifier: Qualifier::Primary,
         imp: Imp::Native(f),
         line: 0,
+        ret,
     });
 }
 
-fn err<T>(msg: impl Into<String>, line: u32) -> R<T> {
+pub(crate) fn err<T>(msg: impl Into<String>, line: u32) -> R<T> {
     Err(Diagnostic::runtime(msg, line))
 }
 
@@ -469,79 +482,8 @@ pub fn install(it: &mut Interp) {
     });
     let _ = float;
 
-    // ---- 文字列
-    add(it, "length", vec![string.clone()], false, |_, a, _| {
-        Ok(Value::Int(s(&a[0]).chars().count().into()))
-    });
-    add(it, "empty?", vec![string.clone()], false, |_, a, _| {
-        Ok(Value::Bool(s(&a[0]).is_empty()))
-    });
-    add(it, "trim", vec![string.clone()], false, |_, a, _| {
-        Ok(Value::str(s(&a[0]).trim()))
-    });
-    add(it, "toUpper", vec![string.clone()], false, |_, a, _| {
-        Ok(Value::str(&s(&a[0]).to_uppercase()))
-    });
-    add(it, "toLower", vec![string.clone()], false, |_, a, _| {
-        Ok(Value::str(&s(&a[0]).to_lowercase()))
-    });
-    add(it, "split", vec![string.clone(), string.clone()], false, |_, a, _| {
-        let sep = s(&a[1]);
-        let parts: Vec<Value> = if sep.is_empty() {
-            s(&a[0]).chars().map(|c| Value::str(&c.to_string())).collect()
-        } else {
-            s(&a[0]).split(sep).map(Value::str).collect()
-        };
-        Ok(list_of(parts))
-    });
-    add(it, "lines", vec![string.clone()], false, |_, a, _| {
-        Ok(list_of(s(&a[0]).lines().map(Value::str).collect()))
-    });
-    add(
-        it,
-        "contains?",
-        vec![string.clone(), string.clone()],
-        false,
-        |_, a, _| Ok(Value::Bool(s(&a[0]).contains(s(&a[1])))),
-    );
-    add(
-        it,
-        "startsWith?",
-        vec![string.clone(), string.clone()],
-        false,
-        |_, a, _| Ok(Value::Bool(s(&a[0]).starts_with(s(&a[1])))),
-    );
-    add(
-        it,
-        "endsWith?",
-        vec![string.clone(), string.clone()],
-        false,
-        |_, a, _| Ok(Value::Bool(s(&a[0]).ends_with(s(&a[1])))),
-    );
-    add(
-        it,
-        "replace",
-        vec![string.clone(), string.clone(), string.clone()],
-        false,
-        |_, a, _| Ok(Value::str(&s(&a[0]).replace(s(&a[1]), s(&a[2])))),
-    );
-    add(
-        it,
-        "slice",
-        vec![string.clone(), integer.clone(), integer.clone()],
-        false,
-        |_, a, _| {
-            let from = int(&a[1]).to_usize().unwrap_or(0);
-            let to = int(&a[2]).to_usize().unwrap_or(0);
-            Ok(Value::str(
-                &s(&a[0])
-                    .chars()
-                    .skip(from)
-                    .take(to.saturating_sub(from))
-                    .collect::<String>(),
-            ))
-        },
-    );
+    // ---- 文字列（src/strings.rs）
+    crate::strings::install(it);
 
     // ---- リスト
     add(it, "length", vec![list_t.clone()], false, |_, a, _| {
