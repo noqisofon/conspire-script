@@ -242,6 +242,11 @@ impl Interp {
         })
     }
 
+    /// a が b より厳密に特殊か
+    fn method_lt(&self, a: &Method, b: &Method, n: usize) -> bool {
+        self.method_le(a, b, n) && (!self.method_le(b, a, n) || (!a.variadic && b.variadic))
+    }
+
     fn method_rank(m: &Method) -> usize {
         m.specs.iter().map(Self::spec_rank).sum::<usize>() * 2 + if m.variadic { 0 } else { 1 }
     }
@@ -285,22 +290,21 @@ impl Interp {
         by_rank(&mut plan.befores);
         by_rank(&mut plan.afters);
         plan.afters.reverse(); // after は一般的なものから
-        if plan.primaries.len() >= 2 {
-            let (a, b) = (&plan.primaries[0], &plan.primaries[1]);
-            let n = args.len();
-            if !(self.method_le(a, b, n) && (!self.method_le(b, a, n) || (!a.variadic && b.variadic))) {
-                let tys: Vec<String> = args.iter().map(|a| self.type_of(a).name.clone()).collect();
-                return Err(Diagnostic::runtime(
-                    format!(
-                        "`{}({})` に当てはまるメソッドが複数あって選べません（{}行目と{}行目）",
-                        g.name,
-                        tys.join(", "),
-                        a.line,
-                        b.line
-                    ),
-                    line,
-                ));
-            }
+        // 1 位が、当てはまる他のすべてのメソッドより厳密に特殊でなければ曖昧
+        let n = args.len();
+        let first = &plan.primaries[0];
+        if let Some(other) = plan.primaries[1..].iter().find(|m| !self.method_lt(first, m, n)) {
+            let tys: Vec<String> = args.iter().map(|a| self.type_of(a).name.clone()).collect();
+            return Err(Diagnostic::runtime(
+                format!(
+                    "`{}({})` に当てはまるメソッドが複数あって選べません（{}行目と{}行目）",
+                    g.name,
+                    tys.join(", "),
+                    first.line,
+                    other.line
+                ),
+                line,
+            ));
         }
         Ok(plan)
     }
@@ -479,7 +483,7 @@ impl Interp {
     // ------------------------------------------------------------- statements
 
     fn lookup_generic_for_def(&self, name: &str, env: &Env, line: u32) -> R<Rc<Generic>> {
-        match env.lookup(name) {
+        match env.lookup_callable(name) {
             Some(Value::Generic(g)) => Ok(g),
             Some(Value::Closure(_)) => Err(Diagnostic::runtime(
                 format!(
@@ -584,7 +588,9 @@ impl Interp {
                     return Err(Diagnostic::new(Code::ImmutableRecord, *line, *col, what.chars().count()).arg(&what));
                 }
                 let v = self.eval(value, env)?;
-                let setter = format!("set{}{}!", name[..1].to_uppercase(), &name[1..]);
+                let mut cs = name.chars();
+                let first = cs.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                let setter = format!("set{}{}!", first, cs.as_str());
                 let f = env.lookup(&setter).ok_or_else(|| {
                     Diagnostic::runtime(format!("`{}` がないので `.{} =` で代入できません", setter, name), *line)
                 })?;
@@ -605,8 +611,8 @@ impl Interp {
                 pure,
                 line,
             } => {
-                let exists = env.vars.borrow().contains_key(name);
-                if !exists {
+                // method と同じく、見えている総称関数（組み込みを含む）があればそれを使う
+                if !matches!(env.lookup_callable(name), Some(Value::Generic(_))) {
                     let g = Rc::new(Generic {
                         name: name.clone(),
                         methods: Default::default(),
@@ -913,7 +919,7 @@ impl Interp {
             }
             ExprKind::Member { recv, name, args, .. } => {
                 let r = self.eval(recv, env)?;
-                let f = env.lookup(name).ok_or_else(|| {
+                let f = env.lookup_callable(name).ok_or_else(|| {
                     Diagnostic::runtime(
                         format!(
                             "`{}` という関数はありません（`x.{}` は `{}(x)` の書き換えです）",

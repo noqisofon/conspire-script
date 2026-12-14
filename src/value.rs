@@ -18,6 +18,8 @@ pub struct Binding {
 
 pub struct Scope {
     pub vars: RefCell<HashMap<String, Binding>>,
+    /// 同じスコープで変数に隠された総称関数・関数。`x.f` からはまだ見える
+    pub shadowed: RefCell<HashMap<String, Value>>,
     pub parent: Option<Env>,
 }
 
@@ -25,6 +27,7 @@ impl Scope {
     pub fn new(parent: Option<Env>) -> Env {
         Rc::new(Scope {
             vars: RefCell::new(HashMap::new()),
+            shadowed: RefCell::new(HashMap::new()),
             parent,
         })
     }
@@ -34,10 +37,32 @@ impl Scope {
         }
         self.parent.as_ref().and_then(|p| p.lookup(name))
     }
+    /// `x.f` 用：呼び出せる値だけを探す（同じ名前の変数は飛ばす）
+    pub fn lookup_callable(&self, name: &str) -> Option<Value> {
+        if let Some(b) = self.vars.borrow().get(name) {
+            if b.value.is_callable() {
+                return Some(b.value.clone());
+            }
+        }
+        if let Some(v) = self.shadowed.borrow().get(name) {
+            return Some(v.clone());
+        }
+        self.parent.as_ref().and_then(|p| p.lookup_callable(name))
+    }
     pub fn define(&self, name: &str, value: Value, mutable: bool) {
-        self.vars
+        let callable = value.is_callable();
+        let old = self
+            .vars
             .borrow_mut()
             .insert(name.to_string(), Binding { value, mutable });
+        if callable {
+            self.shadowed.borrow_mut().remove(name);
+        } else if let Some(old) = old {
+            // `let name = p.name;` でアクセサ `name` を消さない
+            if old.value.is_callable() {
+                self.shadowed.borrow_mut().insert(name.to_string(), old.value);
+            }
+        }
     }
     /// 代入。Ok(true) 成功 / Ok(false) let で宣言されている / Err 見つからない
     pub fn assign(&self, name: &str, value: Value) -> Result<bool, ()> {
@@ -254,10 +279,17 @@ impl Value {
         }
     }
 
+    pub fn is_callable(&self) -> bool {
+        matches!(
+            self,
+            Value::Closure(_) | Value::Generic(_) | Value::Native(..) | Value::Next(_)
+        )
+    }
+
     pub fn to_f64(&self) -> Option<f64> {
         match self {
             Value::Int(n) => n.to_f64(),
-            Value::Rat(r) => Some(r.numer().to_f64()? / r.denom().to_f64()?),
+            Value::Rat(r) => r.to_f64(),
             Value::Float(f) => Some(*f),
             _ => None,
         }

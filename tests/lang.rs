@@ -353,3 +353,50 @@ fn const_is_an_alias_of_let() {
         "ぴよ！\n"
     );
 }
+
+// ---- PR #2 のレビューで見つかった回帰
+
+#[test]
+fn member_access_skips_non_callable_variables() {
+    let src = "
+        record P { name: string }
+        let p = P { name: 'a' };
+        let name = p.name;
+        console.log(p.name, name);
+    ";
+    assert_eq!(run(src), "a a\n");
+}
+
+#[test]
+fn generic_declaration_reuses_builtin_generic() {
+    assert_eq!(
+        run("generic length(x); console.log([1, 2].length, 'abc'.length);"),
+        "2 3\n"
+    );
+}
+
+#[test]
+fn ambiguity_is_checked_against_all_applicable_methods() {
+    let src = "
+        record X1 {} record X2 : X1 {} record X3 : X2 {} record X4 : X3 {}
+        record Y1 {} record Y2 : Y1 {}
+        method f(a: X4, b: Y1) { 'a' }
+        method f(a: X3, b: Y1) { 'b' }
+        method f(a: X1, b: Y2) { 'c' }
+        f(X4 {}, Y2 {});
+    ";
+    assert!(runtime_error(src).contains("選べません"));
+}
+
+#[test]
+fn setter_name_handles_non_ascii_members() {
+    assert!(runtime_error("let x = 1; x.名前 = 2;").contains("set名前!"));
+}
+
+#[test]
+fn huge_rationals_convert_to_float() {
+    assert_eq!(
+        run("let n = expt(10, 400); console.log(toFloat((n + 1) / n));"),
+        "1.0\n"
+    );
+}
