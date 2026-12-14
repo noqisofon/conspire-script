@@ -30,7 +30,8 @@ fn int(v: &Value) -> &BigInt {
     }
 }
 
-/// コードポイントで数えた長さ
+/// コードポイントで数えた長さ。`is_ascii` も全体を走査するので、ASCII でも O(n)
+/// （`Value::Str` は長さも ASCII かどうかも覚えていない。要るようになったらキャッシュする）
 fn count(st: &str) -> usize {
     if st.is_ascii() { st.len() } else { st.chars().count() }
 }
@@ -107,6 +108,9 @@ fn pad(a: &[Value], line: u32, at_start: bool) -> R<Value> {
     let len = count(st);
     if target <= len || fill.is_empty() {
         return Ok(a[0].clone());
+    }
+    if target > 1 << 30 {
+        return err("padStart / padEnd の結果が大きすぎます", line);
     }
     let p: String = fill.chars().cycle().take(target - len).collect();
     Ok(Value::str(&if at_start { p + st } else { format!("{}{}", st, p) }))

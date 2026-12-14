@@ -181,7 +181,7 @@ impl<'a> Checker<'a> {
     /// プログラム全体からレコードと関数の定義を集める（入れ子の中も含めて、名前で）。
     /// 多めに集めるほど「メソッドがない」と言いにくくなるので、安全側に倒れる
     fn collect(&mut self, stmts: &[Stmt], tail: Option<&Expr>) {
-        let mut methods: HashMap<String, Vec<(Vec<Param>, bool)>> = HashMap::new();
+        let mut methods: HashMap<String, Vec<(Vec<Param>, Qualifier)>> = HashMap::new();
         let mut functions: HashMap<String, Vec<Vec<Param>>> = HashMap::new();
         let mut generics: HashSet<String> = HashSet::new();
         {
@@ -278,8 +278,8 @@ impl<'a> Checker<'a> {
                         }
                         None => vec![],
                     };
-                    for (params, primary) in methods.get(&name).into_iter().flatten() {
-                        if *primary {
+                    for (params, qualifier) in methods.get(&name).into_iter().flatten() {
+                        if matches!(qualifier, Qualifier::Primary) {
                             ms.push(SMethod {
                                 specs: params.iter().map(|p| self.spec_ty(&p.ty)).collect(),
                                 variadic: false,
@@ -294,6 +294,15 @@ impl<'a> Checker<'a> {
                             ret: Some(fty.clone()),
                         });
                     }
+                    // `:around` は戻り値を差し替えられるので、一つでもあれば戻り値の型は分からない
+                    if methods
+                        .get(&name)
+                        .is_some_and(|ds| ds.iter().any(|(_, q)| matches!(q, Qualifier::Around)))
+                    {
+                        for m in &mut ms {
+                            m.ret = None;
+                        }
+                    }
                     FnInfo::Generic(ms)
                 }
             };
@@ -304,6 +313,8 @@ impl<'a> Checker<'a> {
     /// 実行中のインタプリタ（prelude と REPL のグローバル）にある総称関数のメソッド
     fn runtime_methods(&self, g: &crate::value::Gc<crate::value::Generic>) -> Option<Vec<SMethod>> {
         let ms = g.methods.borrow();
+        // `:around` は戻り値を差し替えられるので、一つでもあれば戻り値の型は分からない
+        let around = ms.iter().any(|m| matches!(m.qualifier, Qualifier::Around));
         let mut out = vec![];
         for m in ms.iter() {
             if !matches!(m.qualifier, Qualifier::Primary) {
@@ -314,6 +325,7 @@ impl<'a> Checker<'a> {
                 variadic: m.variadic,
                 // REPL で前に定義したレコードのアクセサは、フィールドの型が分からない
                 ret: match (&m.imp, &m.ret) {
+                    _ if around => None,
                     (Imp::Accessor(_), _) => Some(Ty::Any),
                     // 組み込みの戻り値の型（`indexOf` の `Integer | void` など）
                     (_, Some(specs)) => Some(specs.iter().map(|s| self.ty_of_spec(s)).reduce(join).unwrap_or(Ty::Any)),
@@ -1301,7 +1313,7 @@ fn describe(e: &Expr) -> (String, usize) {
 
 struct Collector<'c> {
     records: &'c mut HashMap<String, Option<RecordDef>>,
-    methods: &'c mut HashMap<String, Vec<(Vec<Param>, bool)>>,
+    methods: &'c mut HashMap<String, Vec<(Vec<Param>, Qualifier)>>,
     functions: &'c mut HashMap<String, Vec<Vec<Param>>>,
     generics: &'c mut HashSet<String>,
 }
@@ -1332,7 +1344,7 @@ impl Collector<'_> {
                 self.methods
                     .entry(name.clone())
                     .or_default()
-                    .push((params.clone(), matches!(qualifier, Qualifier::Primary)));
+                    .push((params.clone(), qualifier.clone()));
                 self.expr(body);
             }
             Stmt::Record {

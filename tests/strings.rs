@@ -226,3 +226,27 @@ fn user_methods_can_extend_string_functions() {
         "4\n"
     );
 }
+
+#[test]
+fn around_methods_make_return_types_unknown() {
+    // :around は戻り値を差し替えられるので、組み込みの戻り値の型を信じない
+    assert_eq!(
+        run("method indexOf :around (s: string, t: string) { 0 }\nconsole.log('x'.indexOf('y') + 1);"),
+        "1\n"
+    );
+    assert_eq!(
+        run("method length :around (s: string) { 'abc' }\nconsole.log('x'.length.toUpperCase());"),
+        "ABC\n"
+    );
+    // アクセサも同じ
+    assert_eq!(
+        run("record P { n: Integer }\nmethod n :around (p: P) { 'ぴよ' }\nconsole.log(P { n: 1 }.n.length);"),
+        "2\n"
+    );
+}
+
+#[test]
+fn huge_lengths_are_errors_not_aborts() {
+    assert!(runtime_error("'x'.padStart(1000000000000);").contains("大きすぎます"));
+    assert!(runtime_error("'x'.padEnd(1000000000000, 'ab');").contains("大きすぎます"));
+}
