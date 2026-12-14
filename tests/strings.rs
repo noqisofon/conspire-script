@@ -197,7 +197,7 @@ fn split_and_lines() {
 fn results_carry_types_for_the_checker() {
     // length は Integer と分かるので、そのまま足せる
     assert_eq!(run("let n: Integer = 'abc'.length + 1; console.log(n);"), "4\n");
-    rejects("let n: string = 'abc'.length;", Code::TypeMismatch);
+    rejects("let n: String = 'abc'.length;", Code::TypeMismatch);
     rejects("let b: Integer = 'abc'.startsWith?('a');", Code::TypeMismatch);
     rejects("if 'abc'.length { 1 };", Code::NonBooleanCondition);
 }
@@ -231,11 +231,11 @@ fn user_methods_can_extend_string_functions() {
 fn around_methods_make_return_types_unknown() {
     // :around は戻り値を差し替えられるので、組み込みの戻り値の型を信じない
     assert_eq!(
-        run("method indexOf :around (s: string, t: string) { 0 }\nconsole.log('x'.indexOf('y') + 1);"),
+        run("method indexOf :around (s: String, t: String) { 0 }\nconsole.log('x'.indexOf('y') + 1);"),
         "1\n"
     );
     assert_eq!(
-        run("method length :around (s: string) { 'abc' }\nconsole.log('x'.length.toUpperCase());"),
+        run("method length :around (s: String) { 'abc' }\nconsole.log('x'.length.toUpperCase());"),
         "ABC\n"
     );
     // アクセサも同じ

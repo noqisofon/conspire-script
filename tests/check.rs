@@ -34,7 +34,7 @@ fn runtime_error(src: &str) -> String {
     }
 }
 
-const MAYBE: &str = "let a = 1; let hoge: string | void = if eq?(a, 2) { 'ほげ' };\n";
+const MAYBE: &str = "let a = 1; let hoge: String | void = if eq?(a, 2) { 'ほげ' };\n";
 
 // ---------------------------------------------------------------- void かもしれない
 
@@ -73,11 +73,11 @@ fn operators_on_maybe_void_are_rejected() {
 
 #[test]
 fn accessor_returns_field_type() {
-    let src = "record P { name: string | void }\nlet p = P { name: void };\np.name.length;";
+    let src = "record P { name: String | void }\nlet p = P { name: void };\np.name.length;";
     rejects(src, Code::MaybeVoid);
     // void でないフィールドは通る
     assert_eq!(
-        run("record P { name: string } let p = P { name: 'ぴよ' }; console.log(p.name.length);"),
+        run("record P { name: String } let p = P { name: 'ぴよ' }; console.log(p.name.length);"),
         "2\n"
     );
 }
@@ -89,11 +89,11 @@ fn is_narrows_in_both_branches() {
     let src = format!(
         "{}
         if hoge is void {{ console.log('なし'); }} else {{ console.log(hoge.length); }}
-        if hoge is string s {{ console.log(s.length); }}
-        if hoge is string {{ console.log(hoge.length); }}
+        if hoge is String s {{ console.log(s.length); }}
+        if hoge is String {{ console.log(hoge.length); }}
         if !(hoge is void) {{ console.log(hoge.length); }}
         if void?(hoge) {{ console.log('なし'); }} else {{ console.log(hoge.length); }}
-        if hoge is string && hoge.length > 0 {{ console.log('ある'); }}
+        if hoge is String && hoge.length > 0 {{ console.log('ある'); }}
         if hoge is void || hoge.length > 0 {{ console.log('どちらか'); }}
         console.log(hoge.orElse('既定').length);
         let n = if hoge is void {{ 0 }} else {{ hoge.length }};
@@ -115,13 +115,13 @@ fn narrowing_stays_inside_the_branch() {
 
 #[test]
 fn record_patterns_bind_field_types() {
-    let src = "record P { name: string | void }
+    let src = "record P { name: String | void }
         let p = P { name: 'ぴよ' };
         if p is P { name: n } { n.length; }";
     rejects(src, Code::MaybeVoid);
-    let ok = "record P { name: string | void }
+    let ok = "record P { name: String | void }
         let p = P { name: 'ぴよ' };
-        if p is P { name: n } && n is string s { console.log(s.length); }";
+        if p is P { name: n } && n is String s { console.log(s.length); }";
     assert_eq!(run(ok), "2\n");
 }
 
@@ -129,9 +129,9 @@ fn record_patterns_bind_field_types() {
 
 #[test]
 fn let_annotation_mismatch() {
-    let msg = rejects("let x: string = 1;", Code::TypeMismatch);
+    let msg = rejects("let x: String = 1;", Code::TypeMismatch);
     assert!(msg.contains("`x` should be String, but it is Integer"), "{}", msg);
-    rejects("let a = 1; let x: string = if eq?(a, 1) { 'a' };", Code::MaybeVoid);
+    rejects("let a = 1; let x: String = if eq?(a, 1) { 'a' };", Code::MaybeVoid);
     rejects("let x: Integer = 1.5;", Code::TypeMismatch);
     // 数値塔：Integer は Number として通る
     assert_eq!(run("let x: Number = 1; console.log(x);"), "1\n");
@@ -160,7 +160,7 @@ fn no_method_for_known_types() {
     );
     // union の候補のどれかでも受け取れなければ止める
     rejects(
-        "let a = 1; let v: Integer | string = if eq?(a, 1) { 1 } else { 'a' }; v.length;",
+        "let a = 1; let v: Integer | String = if eq?(a, 1) { 1 } else { 'a' }; v.length;",
         Code::NoMethod,
     );
 }
@@ -168,7 +168,7 @@ fn no_method_for_known_types() {
 #[test]
 fn subtypes_may_be_more_specific_at_runtime() {
     // 静的には Bird でも、実行時は Piyo かもしれないので止めない
-    let src = "record Bird { name: string }
+    let src = "record Bird { name: String }
         record Piyo : Bird { size: Integer }
         let b: Bird = Piyo { name: 'ぴよ', size: 1 };
         console.log(b.size);";
@@ -179,7 +179,7 @@ fn subtypes_may_be_more_specific_at_runtime() {
 fn user_methods_can_accept_void() {
     let src = format!(
         "{}method describe(x: void) {{ 'なし' }}
-        method describe(x: string) {{ x }}
+        method describe(x: String) {{ x }}
         console.log(describe(hoge));",
         MAYBE
     );
@@ -225,7 +225,7 @@ fn unknown_types_are_left_to_runtime() {
 
 #[test]
 fn type_values_and_new() {
-    let src = "record Piyo { name: string }
+    let src = "record Piyo { name: String }
         let p = Piyo.new('ぴよ');
         console.log(p.name);
         method new(t: Type[Piyo]) { Piyo { name: '名無し' } }
@@ -237,7 +237,7 @@ fn type_values_and_new() {
 fn corpse_classes_and_macros_are_checked_after_expansion() {
     let src = "import corpse;
         class Piyo {
-          name: string | void;
+          name: String | void;
           speak(self) { 'ぴよ！' }
           nameLength(self) { self.name.length }
         }";
@@ -245,7 +245,7 @@ fn corpse_classes_and_macros_are_checked_after_expansion() {
     rejects(src, Code::MaybeVoid);
     let ok = "import corpse;
         class Piyo {
-          name: string;
+          name: String;
           speak(self) { 'ぴよ！' }
         }
         macro swap {
@@ -274,13 +274,13 @@ fn unchecked_function_and_block() {
         "{}@unchecked(\"呼ぶ前に確かめてある\")
         function f() {{ hoge.length }}
         @unchecked(\"ここもまとめて\") {{
-          let x: string = 1;
+          let x: String = 1;
         }}
         console.log('ok');",
         MAYBE
     );
     // 静的には通り、ブロックの中の注釈は実行時に止まる
-    assert!(runtime_error(&f).contains("`x` は string のはず"));
+    assert!(runtime_error(&f).contains("`x` は String のはず"));
     // 外の文には効かない
     rejects(
         &format!(
@@ -298,7 +298,7 @@ fn unchecked_needs_a_reason_and_alibi_is_not_unchecked() {
     let e = run_capture("@unchecked() let x = 1;").unwrap_err();
     assert_eq!(e.code, Code::Syntax);
     // @alibi は profiler 向けの言い訳で、型検査は外さない
-    rejects("@alibi(\"軽い\") let x: string = 1;", Code::TypeMismatch);
+    rejects("@alibi(\"軽い\") let x: String = 1;", Code::TypeMismatch);
 }
 
 #[test]
@@ -342,7 +342,7 @@ fn examples_pass_the_checker() {
 
 #[test]
 fn void_predicate_in_method_form_narrows() {
-    let src = "let x: string | void = 'ab';
+    let src = "let x: String | void = 'ab';
         if !x.void? { console.log(x.length); }
         if !x.void?() { console.log(x.length); }
         if x.void? { console.log('なし'); } else { console.log(x.length); }";
@@ -351,7 +351,7 @@ fn void_predicate_in_method_form_narrows() {
     rejects(
         "record P { a: Integer }
         method void?(p: P) { true }
-        let x: string | void = 'ab';
+        let x: String | void = 'ab';
         if !x.void? { x.length; }",
         Code::MaybeVoid,
     );
@@ -359,12 +359,12 @@ fn void_predicate_in_method_form_narrows() {
 
 #[test]
 fn while_condition_narrows_the_body() {
-    let src = "let x: string | void = 'ab';
+    let src = "let x: String | void = 'ab';
         let! i = 0;
         while !(x is void) && i < 1 { console.log(x.length); i = i + 1; }";
     assert_eq!(run(src), "2\n");
     rejects(
-        "let x: string | void = 'ab'; let! i = 0; while i < 1 { x.length; i = i + 1; }",
+        "let x: String | void = 'ab'; let! i = 0; while i < 1 { x.length; i = i + 1; }",
         Code::MaybeVoid,
     );
 }
@@ -378,7 +378,7 @@ fn unknown_then_branch_keeps_void() {
     );
     assert!(msg.contains("`y` may be void"), "{}", msg);
     rejects(
-        "let c = false; let y = if c { 'a'.toString() }; let z: string = y;",
+        "let c = false; let y = if c { 'a'.toString() }; let z: String = y;",
         Code::MaybeVoid,
     );
     rejects(
@@ -436,4 +436,22 @@ fn unknown_decorators_are_rejected() {
     assert_eq!(e.code, Code::Syntax);
     assert!(e.args[0].contains("@uncheked"), "{}", e.args[0]);
     assert_eq!(run("@alibi(\"軽い\") let x = 1; console.log(x);"), "1\n");
+}
+
+#[test]
+fn lowercase_alias_is_reported_by_its_proper_name() {
+    let msg = rejects("let x: string = 1;", Code::TypeMismatch);
+    assert!(msg.contains("String") && !msg.contains("string"), "{msg}");
+    let msg = rejects("let x: integer | boolean = 'a';", Code::TypeMismatch);
+    assert!(msg.contains("Integer") && msg.contains("Boolean"), "{msg}");
+}
+
+#[test]
+fn shadowing_variable_does_not_change_reserved_type_annotation() {
+    // 同名の変数があっても、静的検査は注釈を組み込みの型として読む
+    let msg = rejects("let String = 1;\nlet x: String = 2;", Code::TypeMismatch);
+    assert!(msg.contains("should be String, but it is Integer"), "{msg}");
+    let msg = rejects("let float = 'f';\nfunction f() { let y: float = 'a'; y }", Code::TypeMismatch);
+    assert!(msg.contains("should be Float, but it is String"), "{msg}");
+    assert_eq!(run("let String = 1; let x: String = 'a'; console.log(x, String);"), "a 1\n");
 }

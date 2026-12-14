@@ -6,7 +6,7 @@
 //!   分からない値（注釈のない引数、`let!`、組み込み関数の戻り値など）は `Any` として黙って通す
 //! - **確実に失敗が見える所だけ止める**：「void かもしれない値に `.` で関数を呼ぶ」
 //!   「注釈と合わない値を `let` する」「どのメソッドも受け取れない呼び出し」など。
-//!   union の型は「どの候補でも通る」ことを求める（`string | void` なら void のときも通ること）
+//!   union の型は「どの候補でも通る」ことを求める（`String | void` なら void のときも通ること）
 //! - **`is` で絞り込む**：`if x is void { ... } else { x.length }` の else では x は void でない
 //! - `@unchecked("理由")` を付けた文の中は検査しない。`conspire --unchecked` なら丸ごと飛ばす。
 //!   どちらでも実行時の型検査はそのまま残る
@@ -438,6 +438,9 @@ impl<'a> Checker<'a> {
     // -------------------------------------------------------------- 型の名前
 
     fn named(&self, name: &str) -> Option<Rc<TypeInfo>> {
+        if let Some(t) = self.it.types.reserved(name) {
+            return Some(t);
+        }
         match self.records.get(name) {
             Some(Some((t, _))) => return Some(t.clone()),
             Some(None) => return None,

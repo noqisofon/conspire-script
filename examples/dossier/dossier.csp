@@ -38,7 +38,7 @@
 
 // ---------------------------------------------------------------- HTML
 
-export function escapeHtml(s: string) {
+export function escapeHtml(s: String) {
   s.map(c =>
     if eq?(c, '&') { '&amp;' }
     else if eq?(c, '<') { '&lt;' }
@@ -74,7 +74,7 @@ function percentByte(b: Integer) {
   '%' + hexDigits[quotient(b, 16)] + hexDigits[modulo(b, 16)]
 }
 
-export function percentEncode(s: string) {
+export function percentEncode(s: String) {
   s.codePoints
     .map(cp => if unreserved?(cp) { String.fromCodePoint(cp) }
                else { utf8Bytes(cp).map(percentByte).join('') })
@@ -84,18 +84,18 @@ export function percentEncode(s: string) {
 // ---------------------------------------------------------------- 行の中
 
 // [[ … ]] の中身からページ名を取り出す（| の前。前後の空白は除く）
-function linkTarget(body: string) {
+function linkTarget(body: String) {
   let bar = body.indexOf('|');
   if bar is void { body.trim() } else { body.take(bar).trim() }
 }
 
 // ページ名として使えるか。空と、URL のパスで特別な意味を持つ . / .. は使えない
-function pageName?(t: string) {
+function pageName?(t: String) {
   !t.empty? && !eq?(t, '.') && !eq?(t, '..')
 }
 
 // s の l 文字目の [[ がリンクとして読めるなら、閉じる ]] の位置。読めなければ void
-function linkClose(s: string, l: Integer) {
+function linkClose(s: String, l: Integer) {
   let close = s.indexOf(']]', l + 2);
   if close is void {
     void
@@ -105,7 +105,7 @@ function linkClose(s: string, l: Integer) {
   }
 }
 
-function linkHtml(body: string, base: string) {
+function linkHtml(body: String, base: String) {
   let target = linkTarget(body);
   let bar = body.indexOf('|');
   let label = if bar is void { target } else { body.drop(bar + 1).trim() };
@@ -114,7 +114,7 @@ function linkHtml(body: string, base: string) {
 }
 
 // s を先頭から読み、できた HTML を acc に足していく（末尾呼び出しなので長い行でも伸びない）
-function inline(s: string, base: string, acc: string) {
+function inline(s: String, base: String, acc: String) {
   let l = s.indexOf('[[');
   let b = s.indexOf('**');
   if l is void {
@@ -129,7 +129,7 @@ function inline(s: string, base: string, acc: string) {
 }
 
 // s の l 文字目から [[ が始まる
-function link(s: string, l: Integer, base: string, acc: string) {
+function link(s: String, l: Integer, base: String, acc: String) {
   let before = acc + escapeHtml(s.take(l));
   let close = linkClose(s, l);
   if close is void {
@@ -140,7 +140,7 @@ function link(s: string, l: Integer, base: string, acc: string) {
 }
 
 // from 文字目から後ろで、強調を閉じる ** の位置。リンクの中の ** は飛ばす
-function strongClose(s: string, from: Integer) {
+function strongClose(s: String, from: Integer) {
   let b = s.indexOf('**', from);
   let l = s.indexOf('[[', from);
   if b is void {
@@ -156,7 +156,7 @@ function strongClose(s: string, from: Integer) {
 }
 
 // s の b 文字目から ** が始まる
-function strong(s: string, b: Integer, base: string, acc: string) {
+function strong(s: String, b: Integer, base: String, acc: String) {
   let before = acc + escapeHtml(s.take(b));
   let close = strongClose(s, b + 2);
   if close is void {
@@ -169,29 +169,29 @@ function strong(s: string, b: Integer, base: string, acc: string) {
   }
 }
 
-function inlineHtml(s: string, base: string) { inline(s, base, '') }
+function inlineHtml(s: String, base: String) { inline(s, base, '') }
 
 // ---------------------------------------------------------------- 行ごと
 
 // 見出しなら 1〜3 の段、そうでなければ void
-function headingLevel(t: string) {
+function headingLevel(t: String) {
   let n = t.findIndex(c => !eq?(c, '#'));
   if n is void { void }
   else if n >= 1 && n <= 3 && eq?(t[n], ' ') { n }
   else { void }
 }
 
-function paragraphHtml(lines, base: string) {
+function paragraphHtml(lines, base: String) {
   '<p>' + lines.map(t => inlineHtml(t, base)).join('\n') + '</p>'
 }
 
-function listHtml(items, base: string) {
+function listHtml(items, base: String) {
   '<ul>\n' + items.map(t => '<li>' + inlineHtml(t, base) + '</li>').join('\n') + '\n</ul>'
 }
 
 export generic wikiToHtml(src);
 
-method wikiToHtml(src: string, base: string) {
+method wikiToHtml(src: String, base: String) {
   let! blocks = [];
   let! para = [];
   let! items = [];
@@ -222,4 +222,4 @@ method wikiToHtml(src: string, base: string) {
   blocks.join('\n')
 }
 
-method wikiToHtml(src: string) { wikiToHtml(src, '/wiki/') }
+method wikiToHtml(src: String) { wikiToHtml(src, '/wiki/') }

@@ -32,13 +32,13 @@ examples/dossier/
 | 全部が式 | `if` 式、ブロックの値、`else` なしの `if` は `void` |
 | `?` / `!` 付き識別子 | `eq?`、`setName!`。前に付く `!` は否定 |
 | `let` / `let!` / シャドーイング | `let` への再代入は C0009 |
-| 型注釈 | `let h: string \| void = ...` は実行前（静的検査）と実行時の両方で確かめる |
+| 型注釈 | `let h: String \| void = ...` は実行前（静的検査）と実行時の両方で確かめる |
 | `record` | 継承（`record Piyo : Bird`）、レコードリテラル、`with` 式、アクセサの自動生成 |
 | `generic` / `method` | 型注釈がディスパッチ条件。多重ディスパッチ、`Type[Piyo]`、`void`、`_` |
 | メソッド結合 | `:before` / `:after` / `:around`、`callNextMethod`（corpse の先取り） |
 | UFCS | `x.f(a)` → `f(x, a)`、`x.f` → `f(x)`（統一アクセス原則） |
 | `Piyo.new()` | `new` は普通の総称関数。既定ではフィールドを順に受け取る |
-| `is` | `is void`、`is string s`、`is Piyo { name, size: s }`、`is [x, ...rest]`、`&&` でつなげる |
+| `is` | `is void`、`is String s`、`is Piyo { name, size: s }`、`is [x, ...rest]`、`&&` でつなげる |
 | 数値塔 | Integer（多倍長）⊂ Rational ⊂ Number、Float。`1 / 3 + 1 / 6` → `1/2` |
 | 厳格な真偽値 | `if` / `while` / `&&` / `\|\|` / `!` は Boolean だけ（C0010） |
 | 末尾呼び出し最適化 | トランポリン。総称関数をまたいだ相互再帰も可 |
@@ -56,6 +56,14 @@ examples/dossier/
   `eqv?` は M0 では `eq?` と同じ。`eq?(1, 1.0)` は false（型まで見る）
 - **`!=` は使えない**：`!equal?(a, b)` と書く
 - **`const` は `let` の別名**：構想メモの例にあるため
+- **型の正式名は大文字始まり**（2026-12-14 決定）：`String` / `Integer` / `Boolean` / `Float`。
+  小文字の `string` / `integer` / `boolean` / `float` の4つだけは別名として書ける（`number` などほかの小文字は無い）。
+  無い型の名前を書くと、大文字・小文字だけ違う型があれば「`number` という型はありません。`Number` を意図していましたか？」と候補を出す。
+  型の位置（注釈・`is`・`Type[...]`）ではパーサが読んだ時点で正式名に直すので、実行時のエラー・静的検査のメッセージ・
+  `.WHAT` には正式名しか出ない。docs と例は正式名で書く
+- **型の名前の予約**（2026-12-14 決定）：上の8つ（正式名4つと小文字の別名4つ）はレコード名（corpse の `class` も）に使えない（構文エラー）。
+  変数名には使える。値の位置では変数として、型の位置（注釈・`is`）では同名の変数があっても常に組み込みの型として読む
+  （実行時も静的検査も）。ほかの組み込みの型（`Number`、`List` など）は予約していない
 - **corpse / interrogate の一部は import なしで使える**：`:before` などのメソッド結合と `.WHAT` は
   import なしで使える。`import corpse;` で増えるのは `class` マクロだけ。`import interrogate;` は何も増やさない
 - **`generic f(x) pure;` は読むだけ**：効果推論はまだない
@@ -181,11 +189,11 @@ import せずに `class` と書くと C0013 で `import corpse;` を案内する
 import corpse;
 
 class Piyo extends Bird {
-  name: string;
+  name: String;
   speak(self) { 'ぴよ！' }
 }
 // ↓
-record Piyo : Bird { name: string }
+record Piyo : Bird { name: String }
 method speak(self: Piyo) { 'ぴよ！' }
 ```
 
@@ -211,7 +219,7 @@ union と相性が悪く、全部の式に型を付けようとすると誤検�
   「分からない」（`_`）として**黙って通す**。実行時の検査はそのまま残るので、通したものは実行時に確かめられる
 - 分からない値と void を合わせた型は `_ | void` として残す。`if c { 分からない値 }` の結果も void かもしれないので、
   使う前に `is` で確かめる必要がある（分からない側に吸収しない）
-- union は「どの候補でも通る」ことを求める。`string | void` の値は、void のときも通らなければ止める
+- union は「どの候補でも通る」ことを求める。`String | void` の値は、void のときも通らなければ止める
 - レコードの継承は、静的には `Bird` でも実行時は `Piyo` かもしれないので、どちら向きの継承でも「通りうる」とみなす
 - メソッドはプログラム全体（入れ子の中も）から名前で集める。多めに集めるほど「メソッドがない」と言いにくくなるので安全側に倒れる。
   書く順番（定義より前に呼ぶ）は見ない
@@ -220,8 +228,8 @@ union と相性が悪く、全部の式に型を付けようとすると誤検�
 
 | 番号 | 内容 | 例 |
 |---|---|---|
-| C0014 | void かもしれない値を、void を受け取らない関数・演算子・`for` に渡す | `hoge.length`、`n + 1`、`let s: string = if c { 'a' };` |
-| C0015 | 型注釈と合わない値（`let` の注釈、`function` の引数の注釈） | `let x: string = 1;` |
+| C0014 | void かもしれない値を、void を受け取らない関数・演算子・`for` に渡す | `hoge.length`、`n + 1`、`let s: String = if c { 'a' };` |
+| C0015 | 型注釈と合わない値（`let` の注釈、`function` の引数の注釈） | `let x: String = 1;` |
 | C0016 | どのメソッドも受け取れない総称関数の呼び出し（アクセサを含む） | `3.length`、`f('a')`（`f(x: Integer)` しかない） |
 | C0017 | `function` の引数の数が合わない | `double(1, 2)` |
 | C0010 | 条件が Boolean でないと分かっている | `if 1 { ... }`、`if b`（`b: Boolean \| void`） |
@@ -230,7 +238,7 @@ union と相性が悪く、全部の式に型を付けようとすると誤検�
 **`is` による絞り込み**：`let` と引数（再代入できない変数）だけを絞る。
 
 - `if x is void { A } else { B }`：A では `x` は void、B では void を除いた型
-- `if x is string s { ... }` / `if x is string { ... }`：then では `string`、else では `string` を除いた型（フィールドのパターンがあると else は絞らない）
+- `if x is String s { ... }` / `if x is String { ... }`：then では `String`、else では `String` を除いた型（フィールドのパターンがあると else は絞らない）
 - `!`、`&&`（右辺と then に効く）、`||`（右辺と else に効く）、`void?(x)` / `x.void?` / `x.void?()`（`x is void` と同じ。
   利用者が `void?` にメソッドや関数を足していたら、組み込みの意味とは限らないので絞らない）
 - `while` の条件は本体に効く（`while !(x is void) && i < n { x.length; ... }`）。絞るのは再代入できない変数だけなので、本体の代入で崩れない
@@ -291,7 +299,7 @@ union と相性が悪く、全部の式に型を付けようとすると誤検�
 | 見つからない | `-1` | `#f` | **`void`** | 利用者の決定（2026-12-14）。`find` / `parse` と揃う。戻り値の型が `Integer \| void` なので、静的検査が `is void` での確認を求める |
 | 添字の単位 | UTF-16 | 文字 | **コードポイント** | 前からの `length` / `s[i]` / `for` と同じ。`'🍣'.length` は 1 |
 | 範囲外・負の添字 | 丸める・後ろから数える | エラー | **エラー** | 黙って丸めない（厳格な真偽値と同じ考え）。後ろから取るのは `takeRight` / `dropRight` |
-| `at` | 負で後ろから、範囲外は `undefined` | – | **負で後ろから、範囲外は `void`** | `at` はそのための関数なので JS に合わせた。戻り値は `string \| void` |
+| `at` | 負で後ろから、範囲外は `undefined` | – | **負で後ろから、範囲外は `void`** | `at` はそのための関数なので JS に合わせた。戻り値は `String \| void` |
 | `padStart` が長い文字列に | そのまま | 切り詰める | **そのまま** | 黙って文字を失わない。結果が 2^30 バイトを超える長さはエラー（`repeat` と同じ） |
 | `replace` | 最初の一つ | 範囲の置き換え | **最初の一つ**（全部は `replaceAll`） | 名前は JS なので意味も JS。前の `replace` は全部置き換えていたので**意味が変わった** |
 | 述語 | `includes` | `string-prefix?` | **`includes?` / `startsWith?`** | 述語は `?` で終わる言語の約束 |
@@ -379,7 +387,7 @@ let rest = if i is void { s } else { s.slice(i + 1) };   // 通る
 ```js
 // honi.csp
 export function find(xs, x) { ... }
-export record Bone { name: string }
+export record Bone { name: String }
 function helper() { ... }          // export しないので外からは見えない
 
 // main.csp

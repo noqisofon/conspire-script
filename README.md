@@ -22,9 +22,9 @@ JS には一切触れずに、JS っぽく書けます。
 ## ちょっとだけ
 
 ```js
-record Piyo { name: string, size: Integer }
+record Piyo { name: String, size: Integer }
 
-method new(t: Type[Piyo], name: string) {
+method new(t: Type[Piyo], name: String) {
   Piyo { name: name, size: 1 }
 }
 

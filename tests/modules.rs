@@ -55,7 +55,7 @@ fn exported_names_are_usable_unqualified() {
                 "honi.csp",
                 "export function find(xs, x) { xs.contains?(x) }
                  export let answer = 42;
-                 export record Bone { name: string, size: Integer }
+                 export record Bone { name: String, size: Integer }
                  function secret() { 'ひみつ' }",
             ),
             (
@@ -109,7 +109,7 @@ fn importing_a_record_brings_its_accessors() {
     let dir = files(
         "record",
         &[
-            ("bird.csp", "export record Bird { name: string }"),
+            ("bird.csp", "export record Bird { name: String }"),
             (
                 "main.csp",
                 "import 'bird' { Bird };\nconsole.log(Bird { name: 'ぴよ' }.name);",
@@ -344,7 +344,7 @@ fn explicit_imports_win_over_conspire_base() {
             ("unknown.csp", "import conspire.nothing;"),
             (
                 "corpse.csp",
-                "import corpse { class };\nclass P { name: string; }\nconsole.log(P { name: 'p' }.name);",
+                "import corpse { class };\nclass P { name: String; }\nconsole.log(P { name: 'p' }.name);",
             ),
             ("corpse-bad.csp", "import corpse { piyo };"),
         ],
@@ -384,8 +384,8 @@ fn checker_sees_imported_functions_and_records() {
         &[
             (
                 "lib.csp",
-                "export function greet(name: string) { 'やあ ' + name }
-                 export record Note { title: string | void }
+                "export function greet(name: String) { 'やあ ' + name }
+                 export record Note { title: String | void }
                  export generic size(x);
                  method size(n: Note) { 1 }",
             ),
@@ -417,7 +417,7 @@ fn imported_modules_are_checked_too() {
     let dir = files(
         "check-dep",
         &[
-            ("bad.csp", "\nexport function f(x: string) { x }\nlet y: Integer = 'a';"),
+            ("bad.csp", "\nexport function f(x: String) { x }\nlet y: Integer = 'a';"),
             ("main.csp", "import 'bad';\nconsole.log(f('a'));"),
         ],
     );
@@ -493,7 +493,7 @@ fn exported_classes_and_unchecked_definitions() {
             (
                 "bird.csp",
                 "import corpse;
-                 export class Piyo { name: string; speak(self) { self.name + '：ぴよ！' } }
+                 export class Piyo { name: String; speak(self) { self.name + '：ぴよ！' } }
                  export generic speak(self);
                  @unchecked(\"試験\") export function loose(x) { x }
                  export @unchecked(\"試験\") function loose2(x) { x }",
@@ -515,8 +515,8 @@ fn accessors_with_the_same_field_name_are_merged() {
     let dir = files(
         "accessors",
         &[
-            ("bird.csp", "export record Bird { name: string, wings: Integer }"),
-            ("dog.csp", "export record Dog { name: string | void }"),
+            ("bird.csp", "export record Bird { name: String, wings: Integer }"),
+            ("dog.csp", "export record Dog { name: String | void }"),
             (
                 "main.csp",
                 "import 'bird';
@@ -533,7 +533,7 @@ fn accessors_with_the_same_field_name_are_merged() {
             // 自分のレコードの name も同じ総称関数に入る
             (
                 "own.csp",
-                "import 'bird';\nimport 'dog';\nrecord Cat { name: string }\nconsole.log(Cat { name: 'たま' }.name, Bird { name: 'ぴよ', wings: 2 }.name);",
+                "import 'bird';\nimport 'dog';\nrecord Cat { name: String }\nconsole.log(Cat { name: 'たま' }.name, Bird { name: 'ぴよ', wings: 2 }.name);",
             ),
             // アクセサでない総称関数とはまとめない
             (
