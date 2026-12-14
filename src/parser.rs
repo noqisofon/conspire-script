@@ -97,7 +97,7 @@ fn ends_with_block(e: &Expr) -> bool {
 /// 型の小文字の別名（`string` / `integer` / `boolean` / `float` の4つだけ）を正式名に直す。
 /// 型の位置では読んだ時点で正式名にするので、エラー表示や静的検査には正式名しか出ない。
 pub fn canonical_type_name(name: String) -> String {
-    match name.as_str() {
+    match macros::strip(&name) {
         "string" => "String".into(),
         "integer" => "Integer".into(),
         "boolean" => "Boolean".into(),
@@ -116,7 +116,7 @@ pub fn is_reserved_type_name(name: &str) -> bool {
 }
 
 fn capitalized(s: &str) -> bool {
-    s.chars().next().map_or(false, |c| c.is_uppercase())
+    s.chars().next().is_some_and(|c| c.is_uppercase())
 }
 
 impl Parser {
@@ -430,13 +430,14 @@ impl Parser {
             }
             Tok::Record => {
                 self.advance();
-                if let Tok::Ident(n) = self.peek() {
-                    if is_reserved_type_name(n) {
-                        return self.err(&format!(
-                            "`{}` は組み込みの型の名前なので、レコード名には使えません（正式名 String / Integer / Boolean / Float と小文字の別名 string / integer / boolean / float は予約されています）",
-                            n
-                        ));
-                    }
+                if let Tok::Ident(n) = self.peek()
+                    && is_reserved_type_name(macros::strip(n))
+                {
+                    let plain = macros::strip(n);
+                    return self.err(&format!(
+                        "`{}` は組み込みの型の名前なので、レコード名には使えません（正式名 String / Integer / Boolean / Float と小文字の別名 string / integer / boolean / float は予約されています）",
+                        plain
+                    ));
                 }
                 let name = self.ident("レコード名")?;
                 let parent = if self.eat(&Tok::Colon) {
@@ -1022,10 +1023,18 @@ impl Parser {
 
     fn field_inits(&mut self) -> PResult<Vec<(String, Expr)>> {
         // `{` は読み済み
-        let mut fields = Vec::new();
+        let mut fields: Vec<(String, Expr)> = Vec::new();
         while !self.check(&Tok::RBrace) {
             let t = self.cur().clone();
             let name = self.ident("フィールド名")?;
+            let plain = macros::strip(&name);
+            if fields.iter().any(|(prev, _)| macros::strip(prev) == plain) {
+                return Err(Diagnostic::syntax(
+                    &format!("フィールド `{}` が重複しています", plain),
+                    t.line,
+                    t.col,
+                ));
+            }
             let value = if self.eat(&Tok::Colon) {
                 self.expr()?
             } else {
@@ -1125,10 +1134,10 @@ impl Parser {
                     });
                 }
                 // `new Piyo()` は知らない子
-                if name == "new" {
-                    if let Tok::Ident(ty) = self.peek_at(1).clone() {
-                        return Err(Diagnostic::new(Code::NewOperator, t.line, t.col, 3).arg(&ty));
-                    }
+                if macros::strip(&name) == "new"
+                    && let Tok::Ident(ty) = self.peek_at(1).clone()
+                {
+                    return Err(Diagnostic::new(Code::NewOperator, t.line, t.col, 3).arg(&ty));
                 }
                 self.advance();
                 if allow_rec && capitalized(&name) && self.check(&Tok::LBrace) {
@@ -1561,13 +1570,13 @@ impl Parser {
                     let mut iters = Vec::new();
                     loop {
                         let save = *i;
-                        if !iters.is_empty() {
-                            if let Some(s) = sep {
-                                if *i < end && macros::tok_eq(&self.at(*i).tok, s) {
-                                    *i += 1;
-                                } else {
-                                    break;
-                                }
+                        if !iters.is_empty()
+                            && let Some(s) = sep
+                        {
+                            if *i < end && macros::tok_eq(&self.at(*i).tok, s) {
+                                *i += 1;
+                            } else {
+                                break;
                             }
                         }
                         let mut b = Bindings::new();

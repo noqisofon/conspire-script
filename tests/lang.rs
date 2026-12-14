@@ -599,3 +599,26 @@ fn constable_render_handles_zero_col_with_hint() {
     let rendered = d.render_constable("test.csp", "x = 1;");
     assert!(rendered.contains("ヒント:"), "{rendered}");
 }
+
+#[test]
+fn void_and_any_specs_are_canonical() {
+    let src = "
+        method f(x: Void) { 'A' }
+        method f(x: void) { 'B' }
+        method g(x: Any) { 'X' }
+        method g(x: _) { 'Y' }
+        console.log(f(void), f.HOW.length, g(1), g.HOW.length);
+    ";
+    assert_eq!(run(src), "B 1 Y 1\n");
+}
+
+#[test]
+fn duplicate_fields_in_record_lit_and_with_are_rejected() {
+    fails_with("record P { a: Integer }\nP { a: 1, a: 2 };", Code::Syntax);
+    fails_with("record P { a: Integer }\nlet p = P { a: 1 };\np with { a: 2, a: 3 };", Code::Syntax);
+}
+
+#[test]
+fn let_not_equals_is_not_let_bang() {
+    fails_with("let!=1;", Code::NotEquals);
+}

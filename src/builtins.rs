@@ -461,12 +461,12 @@ pub fn install(it: &mut Interp) {
         Ok(Value::Float(a[0].to_f64().unwrap().powf(a[1].to_f64().unwrap())))
     });
     add(it, "sqrt", vec![number.clone()], false, |_, a, _| {
-        if let Value::Int(n) = &a[0] {
-            if !n.is_negative() {
-                let r = n.sqrt();
-                if &(&r * &r) == n {
-                    return Ok(Value::Int(r));
-                }
+        if let Value::Int(n) = &a[0]
+            && !n.is_negative()
+        {
+            let r = n.sqrt();
+            if &(&r * &r) == n {
+                return Ok(Value::Int(r));
             }
         }
         Ok(Value::Float(a[0].to_f64().unwrap().sqrt()))

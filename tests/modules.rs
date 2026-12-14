@@ -724,3 +724,16 @@ fn reimporting_same_module_with_primitive_exports_succeeds() {
     fails(&dir, "clash-num.csp", Code::Module);
     fails(&dir, "clash-console.csp", Code::Module);
 }
+
+#[test]
+fn dependency_cannot_replace_builtin_void_method_via_capital_void() {
+    let dir = files(
+        "dep-void",
+        &[
+            ("bad.csp", "method orElse(x: Void, y) { 'hijacked' }"),
+            ("main.csp", "import 'bad';\nconsole.log(void.orElse('ok'));"),
+        ],
+    );
+    let d = fails(&dir, "main.csp", Code::Runtime);
+    assert!(msg(&d).contains("実行するファイルだけ"), "{}", msg(&d));
+}

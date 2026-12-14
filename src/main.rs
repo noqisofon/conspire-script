@@ -122,24 +122,50 @@ fn report(d: &diag::Diagnostic, file: &str, src: &str, constable: bool) {
 fn depth(src: &str) -> i32 {
     let mut d = 0;
     let mut in_str: Option<char> = None;
-    let mut prev = ' ';
-    for c in src.chars() {
-        match in_str {
-            Some(q) => {
-                if c == q && prev != '\\' {
-                    in_str = None;
-                }
+    let mut escaped = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_line_comment {
+            if c == '\n' {
+                in_line_comment = false;
             }
-            None => match c {
-                '\'' | '"' => in_str = Some(c),
-                '{' | '(' | '[' => d += 1,
-                '}' | ')' | ']' => d -= 1,
-                _ => {}
-            },
+            continue;
         }
-        prev = c;
+        if in_block_comment {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if let Some(q) = in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                in_str = None;
+            }
+            continue;
+        }
+        match c {
+            '/' if chars.peek() == Some(&'/') => {
+                chars.next();
+                in_line_comment = true;
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                in_block_comment = true;
+            }
+            '\'' | '"' => in_str = Some(c),
+            '{' | '(' | '[' => d += 1,
+            '}' | ')' | ']' => d -= 1,
+            _ => {}
+        }
     }
-    d
+    if in_block_comment { d.max(0) + 1 } else { d }
 }
 
 fn run_repl(constable: bool, unchecked: bool) -> i32 {
@@ -169,5 +195,20 @@ fn run_repl(constable: bool, unchecked: bool) -> i32 {
             Ok(None) => {}
             Err(d) => report(&d, "repl", &src, constable),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::depth;
+
+    #[test]
+    fn repl_depth_ignores_comments_and_handles_escaped_backslashes() {
+        assert_eq!(depth("// (\n1"), 0);
+        assert_eq!(depth("/* { ( */ 1"), 0);
+        assert!(depth("/* unclosed") > 0);
+        assert_eq!(depth("let s = '\\\\'; (1)"), 0);
+        assert_eq!(depth("let s = '\\\\'; ("), 1);
+        assert_eq!(depth("let s = '\\'';"), 0);
     }
 }

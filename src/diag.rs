@@ -318,45 +318,45 @@ impl Diagnostic {
     /// `--check=constable` の出力
     pub fn render_constable(&self, file: &str, src: &str) -> String {
         let mut out = format!("constable: {}\n", self.fill(self.code.long()));
-        if self.line > 0 {
-            if let Some(text) = src.lines().nth(self.line as usize - 1) {
-                let gutter = format!("{:>3} | ", self.line);
-                out.push_str(&format!("\n{}{}\n", gutter, text));
-                if self.col > 0 {
-                    let pad: String = text
-                        .chars()
-                        .take(self.col as usize - 1)
-                        .map(|c| {
-                            if c == '\t' {
-                                '\t'
-                            } else if c.is_ascii() {
-                                ' '
-                            } else {
-                                '　'
-                            }
-                        })
-                        .collect();
-                    out.push_str(&format!(
-                        "{}{}{}\n",
-                        " ".repeat(gutter.len()),
-                        pad,
-                        "^".repeat(self.len.max(1) as usize)
-                    ));
-                }
-                if let Some(s) = self.did_you_mean() {
-                    out.push_str(&format!("  もしかして: `{}`\n", s));
-                }
-                if let Some(h) = self.code.hint() {
-                    let src_after = if self.col > 0 {
-                        text.chars()
-                            .skip(self.col as usize - 1 + self.len as usize)
-                            .collect::<String>()
-                    } else {
-                        String::new()
-                    };
-                    let h = self.fill(h).replace("{src}", src_after.trim());
-                    out.push_str(&format!("  ヒント: {}\n", h));
-                }
+        if self.line > 0
+            && let Some(text) = src.lines().nth(self.line as usize - 1)
+        {
+            let gutter = format!("{:>3} | ", self.line);
+            out.push_str(&format!("\n{}{}\n", gutter, text));
+            if self.col > 0 {
+                let pad: String = text
+                    .chars()
+                    .take(self.col as usize - 1)
+                    .map(|c| {
+                        if c == '\t' {
+                            '\t'
+                        } else if c.is_ascii() {
+                            ' '
+                        } else {
+                            '　'
+                        }
+                    })
+                    .collect();
+                out.push_str(&format!(
+                    "{}{}{}\n",
+                    " ".repeat(gutter.len()),
+                    pad,
+                    "^".repeat(self.len.max(1) as usize)
+                ));
+            }
+            if let Some(s) = self.did_you_mean() {
+                out.push_str(&format!("  もしかして: `{}`\n", s));
+            }
+            if let Some(h) = self.code.hint() {
+                let src_after = if self.col > 0 {
+                    text.chars()
+                        .skip(self.col as usize - 1 + self.len as usize)
+                        .collect::<String>()
+                } else {
+                    String::new()
+                };
+                let h = self.fill(h).replace("{src}", src_after.trim());
+                out.push_str(&format!("  ヒント: {}\n", h));
             }
         }
         out.push_str(&format!(

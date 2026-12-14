@@ -359,3 +359,12 @@ fn unbalanced_patterns_are_rejected() {
     let (_, msg) = error("macro m { { ( $x:tt ] } => { $x } }");
     assert!(msg.contains("括弧の対応"), "{}", msg);
 }
+
+#[test]
+fn macros_respect_reserved_type_names_and_canonical_aliases() {
+    let (code, _) = error("macro m { {} => { record String { a: Integer } } }\nm;");
+    assert_eq!(code, Code::Syntax);
+    let (code, msg) = error("macro m { {} => { let x: string = 1; } }\nm;");
+    assert_eq!(code, Code::TypeMismatch);
+    assert!(msg.contains("String") && !msg.contains("string"), "{}", msg);
+}

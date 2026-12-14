@@ -201,7 +201,18 @@ impl<'a> Checker<'a> {
                 v.expr(e);
             }
         }
-        self.void_pred_is_builtin = !methods.contains_key("void?") && !functions.contains_key("void?");
+        let rt_void_builtin = match self.it.globals.lookup_func("void?") {
+            Some(Value::Generic(g)) => {
+                let ms = g.methods.borrow();
+                ms.len() == 1
+                    && &*ms[0].module == crate::module::BASE
+                    && matches!(ms[0].qualifier, Qualifier::Primary)
+                    && matches!(ms[0].imp, Imp::Native(_))
+            }
+            _ => false,
+        };
+        self.void_pred_is_builtin =
+            rt_void_builtin && !methods.contains_key("void?") && !functions.contains_key("void?");
         let names: Vec<String> = self.record_defs.keys().cloned().collect();
         for n in names {
             self.record(&n, &mut vec![]);
@@ -244,6 +255,9 @@ impl<'a> Checker<'a> {
             let mut v = FieldNames(&mut clashing_fields);
             for s in stmts {
                 v.stmt(s);
+            }
+            if let Some(e) = tail {
+                v.expr(e);
             }
         }
 
@@ -345,11 +359,16 @@ impl<'a> Checker<'a> {
 
     /// 実行時の型が覚えているフィールドの型（分からなければ Any）
     fn field_ty(&self, t: &Rc<TypeInfo>, i: usize) -> Ty {
-        match t.field_types.get(i) {
+        let base = match t.field_types.get(i) {
             Some(specs) if !specs.is_empty() => {
                 specs.iter().map(|s| self.ty_of_spec(s)).reduce(join).unwrap_or(Ty::Any)
             }
             _ => Ty::Any,
+        };
+        if t.optional.get(i).copied().unwrap_or(false) {
+            join(base, Ty::void())
+        } else {
+            base
         }
     }
 
@@ -695,6 +714,13 @@ impl<'a> Checker<'a> {
                         return;
                     }
                 }
+                if let Some((_, mutable)) = self.runtime_var(name) {
+                    if !mutable {
+                        let d = Diagnostic::new(Code::LetReassign, *line, *col, name.chars().count()).arg(name);
+                        self.report(d);
+                    }
+                    return;
+                }
                 // 変数がどこにもない（関数ならそれは実行時に「関数なので代入できません」と教える）
                 if !self.visible(name) {
                     self.undefined(name, *line, *col);
@@ -866,7 +892,8 @@ impl<'a> Checker<'a> {
                         self.call(n, &exprs, &arg_tys, e)
                     }
                     _ => {
-                        self.expr(callee);
+                        let ct = self.expr(callee);
+                        self.not_void(&ct, callee);
                         Ty::Any
                     }
                 }
@@ -890,7 +917,8 @@ impl<'a> Checker<'a> {
             ExprKind::Index { target, index } => {
                 let t = self.expr(target);
                 self.not_void(&t, target);
-                self.expr(index);
+                let idx = self.expr(index);
+                self.not_void(&idx, index);
                 Ty::Any
             }
             ExprKind::With { target, fields } => {
@@ -958,8 +986,12 @@ impl<'a> Checker<'a> {
                 self.boolean(&t, cond);
                 // 本体は条件が成り立ったときだけ動く。絞るのは let と引数だけなので、本体の中の代入で崩れない
                 let (then_n, _) = self.cond_facts(cond);
+                let binds = self.cond_binds(cond);
                 self.push();
                 self.apply_facts(&then_n);
+                for (n, t) in binds {
+                    self.bind(&n, t, false);
+                }
                 self.expr(body);
                 self.pop();
                 Ty::void()
@@ -1504,7 +1536,13 @@ impl<'a> Checker<'a> {
                         Ty::Union(xs) if xs.len() == 1 => match &xs[0] {
                             Atom::Inst(r) => match self.records.get(&r.name) {
                                 Some(Some((rt, f))) if Rc::ptr_eq(rt, r) => Some(f.clone()),
-                                _ => None,
+                                _ => r.fields.as_ref().map(|names| {
+                                    names
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, n)| (n.clone(), self.field_ty(r, i)))
+                                        .collect()
+                                }),
                             },
                             _ => None,
                         },

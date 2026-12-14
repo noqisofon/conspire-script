@@ -703,3 +703,88 @@ fn constable_explains_optional_and_field_types() {
     let s = e.render_constable("test.csp", "");
     assert!(s.contains("実行時には確かめていません"), "{s}");
 }
+
+#[test]
+fn maybe_void_index_and_callee_are_rejected() {
+    rejects("let i = 'abc'.indexOf('/'); 'abc'[i];", Code::MaybeVoid);
+    rejects("let f = if false { x => x }; f(1);", Code::MaybeVoid);
+    rejects("let f = void; f();", Code::MaybeVoid);
+}
+
+#[test]
+fn imported_record_pattern_binds_field_types() {
+    let dir = std::env::temp_dir().join(format!("conspire-check-pat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("bird.csp"),
+        "export record Bird { name: String, ?wings: Integer }",
+    )
+    .unwrap();
+    let main = dir.join("main.csp");
+    let main = main.to_str().unwrap();
+
+    // import したレコードの分解でも、省略できるフィールドの `| void` が伝わる
+    let d = conspire::run_capture_in(
+        main,
+        "import 'bird';\nlet b = Bird { name: 'ぴよ' };\nif b is Bird { wings } { wings + 1 }",
+    )
+    .unwrap_err();
+    assert_eq!(d.code, Code::MaybeVoid, "{}", d.render_short("main.csp"));
+
+    let out = conspire::run_capture_in(
+        main,
+        "import 'bird';\nlet b = Bird { name: 'ぴよ', wings: 2 };\nif b is Bird { name, wings } { if wings is Integer w { console.log(name.length, w + 1); } }",
+    )
+    .unwrap();
+    assert_eq!(out, "2 3\n");
+}
+
+#[test]
+fn while_is_binds_in_condition_and_body() {
+    let src = "
+        let! x: Integer | void = 3;
+        let! total = 0;
+        while x is Integer n && n > 0 {
+            total = total + n;
+            x = if n > 1 { n - 1 };
+        }
+        console.log(total);
+    ";
+    assert_eq!(run(src), "6\n");
+
+    let list_walk = "
+        record Node { val: Integer, ?next: Node }
+        let! cur: Node | void = Node { val: 1, next: Node { val: 2, next: Node { val: 3 } } };
+        let! sum = 0;
+        while cur is Node { val, next } {
+            sum = sum + val;
+            cur = next;
+        }
+        console.log(sum);
+    ";
+    assert_eq!(run(list_walk), "6\n");
+}
+
+#[test]
+fn overridden_void_predicate_in_repl_stops_narrowing() {
+    let mut it = Interp::new("repl");
+    eval_repl(&mut it, "method void?(x: String) { true }").unwrap();
+    let Err(e) = eval_repl(&mut it, "let x: String | void = 'ab'; if !void?(x) { x.length }") else {
+        panic!("MaybeVoid を期待しました");
+    };
+    assert_eq!(e.code, Code::MaybeVoid, "{}", e.render_short("repl"));
+}
+
+#[test]
+fn reassigning_repl_immutable_var_is_caught_statically() {
+    let mut it = Interp::new("repl");
+    it.captured = Some(String::new());
+    eval_repl(&mut it, "let x = 1;").unwrap();
+    let Err(e) = eval_repl(&mut it, "console.log('ran'); x = 2;") else {
+        panic!("LetReassign を期待しました");
+    };
+    assert_eq!(e.code, Code::LetReassign, "{}", e.render_short("repl"));
+    // 実行前に止まるので console.log は走らない
+    assert_eq!(it.captured.as_deref(), Some(""));
+}

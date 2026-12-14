@@ -253,11 +253,21 @@ impl Interp {
         })
     }
 
+    fn inst_spec(&self, t: Rc<TypeInfo>) -> Spec {
+        if Rc::ptr_eq(&t, &self.types.any) {
+            Spec::Any
+        } else if Rc::ptr_eq(&t, &self.types.void) {
+            Spec::Void
+        } else {
+            Spec::Instance(t)
+        }
+    }
+
     fn spec_of(&self, ty: &TypeExpr, env: &Env, line: u32) -> R<Spec> {
         Ok(match ty {
             TypeExpr::Any => Spec::Any,
             TypeExpr::Void => Spec::Void,
-            TypeExpr::Named(n) => Spec::Instance(self.resolve_type(n, env, line)?),
+            TypeExpr::Named(n) => self.inst_spec(self.resolve_type(n, env, line)?),
             TypeExpr::Apply(n, args) if n == "Type" => match args.as_slice() {
                 [TypeExpr::Named(inner)] => Spec::TypeOf(self.resolve_type(inner, env, line)?),
                 _ => {
@@ -267,7 +277,7 @@ impl Interp {
                     ));
                 }
             },
-            TypeExpr::Apply(n, _) => Spec::Instance(self.resolve_type(n, env, line)?),
+            TypeExpr::Apply(n, _) => self.inst_spec(self.resolve_type(n, env, line)?),
             TypeExpr::Union(_) => {
                 return Err(Diagnostic::runtime(
                     "メソッドの引数（ディスパッチ条件）には `|` を使えません。メソッドを分けてください",
@@ -712,35 +722,37 @@ impl Interp {
                 ..
             } => {
                 let v = self.eval(value, env)?;
-                if let Some(ty) = ty {
-                    if !self.value_matches(&v, ty, env, *line)? {
-                        return Err(Diagnostic::runtime(
-                            format!(
-                                "`{}` は {} のはずですが、{} でした",
-                                name,
-                                type_expr_name(ty),
-                                self.type_of(&v).name
-                            ),
-                            *line,
-                        ));
-                    }
+                if let Some(ty) = ty
+                    && !self.value_matches(&v, ty, env, *line)?
+                {
+                    return Err(Diagnostic::runtime(
+                        format!(
+                            "`{}` は {} のはずですが、{} でした",
+                            name,
+                            type_expr_name(ty),
+                            self.type_of(&v).name
+                        ),
+                        *line,
+                    ));
                 }
                 env.define(name, v, *mutable);
             }
             Stmt::Assign { name, value, line, col } => {
                 let v = self.eval(value, env)?;
                 match env.assign(name, v) {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    AssignResult::Ok => {}
+                    AssignResult::Immutable => {
                         return Err(Diagnostic::new(Code::LetReassign, *line, *col, name.chars().count()).arg(name));
                     }
-                    Err(()) if env.lookup_func(name).is_some() => {
+                    AssignResult::NotFound if env.lookup_func(name).is_some() => {
                         return Err(Diagnostic::runtime(
                             format!("`{}` は関数なので代入できません", name),
                             *line,
                         ));
                     }
-                    Err(()) => return Err(Diagnostic::runtime(format!("`{}` は定義されていません", name), *line)),
+                    AssignResult::NotFound => {
+                        return Err(Diagnostic::runtime(format!("`{}` は定義されていません", name), *line));
+                    }
                 }
             }
             Stmt::SetMember {
@@ -1263,8 +1275,8 @@ impl Interp {
                 Value::Void
             }
             ExprKind::While { cond, body } => {
-                while self.eval_bool(cond, env, "while の条件")? {
-                    self.eval(body, env)?;
+                while let Some(inner) = self.eval_cond(cond, env)? {
+                    self.eval(body, &inner)?;
                 }
                 Value::Void
             }
