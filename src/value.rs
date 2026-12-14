@@ -14,6 +14,7 @@ use dumpster::{TraceWith, Visitor};
 
 pub type Env = Gc<Scope>;
 
+#[derive(Clone)]
 pub struct Binding {
     pub value: Value,
     pub mutable: bool,

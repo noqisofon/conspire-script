@@ -632,3 +632,67 @@ fn unchecked_import_is_a_syntax_error() {
     let d = fails(&dir, "main.csp", Code::Syntax);
     assert!(msg(&d).contains("@unchecked"), "{}", msg(&d));
 }
+
+#[test]
+fn dependencies_cannot_wrap_conspire_base_methods() {
+    // :around / :before / :after も組み込みの挙動を変えられるので、依存モジュールからは重ねられない（PR 9 のレビュー）
+    let dir = files(
+        "base-wrap",
+        &[
+            (
+                "around.csp",
+                "method length :around (s: String) { 0 }\nexport let x = 1;",
+            ),
+            (
+                "before.csp",
+                "method length :before (s) { console.log('前') }\nexport let x = 1;",
+            ),
+            ("main-around.csp", "import 'around';\nconsole.log('abc'.length);"),
+            ("main-before.csp", "import 'before';\nconsole.log('abc'.length);"),
+            // 実行するファイルは重ねられる
+            (
+                "own.csp",
+                "method length :around (s: String) { 0 }\nconsole.log('abc'.length);",
+            ),
+            // 自分の型だけに当てはまる :around は依存モジュールでもよい
+            (
+                "box.csp",
+                "export record Box { n: Integer }\nmethod length(b: Box) { b.n }\nmethod length :around (b: Box) { callNextMethod() * 10 }",
+            ),
+            (
+                "main-box.csp",
+                "import 'box';\nconsole.log(Box { n: 2 }.length, 'abc'.length);",
+            ),
+        ],
+    );
+    for f in ["main-around.csp", "main-before.csp"] {
+        let d = fails(&dir, f, Code::Runtime);
+        assert!(msg(&d).contains("実行するファイルだけ"), "{}", msg(&d));
+    }
+    assert_eq!(run(&dir, "own.csp"), "0\n");
+    assert_eq!(run(&dir, "main-box.csp"), "20 3\n");
+}
+
+#[test]
+fn failed_repl_import_leaves_no_names() {
+    let dir = files(
+        "repl-atomic",
+        &[
+            ("a.csp", "export function fromA() { 'a' }"),
+            ("b.csp", "export function clash() { 'b' }"),
+            ("c.csp", "export function clash() { 'c' }"),
+        ],
+    );
+    let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    let mut it = Interp::new("repl");
+    let src = format!("import '{}';\nimport '{}';\nimport '{}';", p("a"), p("b"), p("c"));
+    assert!(eval_repl(&mut it, &src).is_err());
+    // 失敗した入力の import は一つも残らない
+    assert!(eval_repl(&mut it, "fromA()").is_err());
+    assert!(eval_repl(&mut it, "clash()").is_err());
+    // やり直せる
+    let v = eval_repl(&mut it, &format!("import '{}';\nfromA()", p("a")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.repr(), "'a'");
+}

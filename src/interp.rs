@@ -765,6 +765,47 @@ impl Interp {
                         *line,
                     ));
                 }
+                // `:around` / `:before` / `:after` は組み込みのメソッドより先に（または前後に）走るので、
+                // 置き換えと同じく組み込みの挙動を変えられる。実行するファイル（と REPL）以外では、
+                // 当てはまる引数が組み込みのメソッドと重なる修飾子つきのメソッドを足せない
+                if !matches!(qualifier, Qualifier::Primary) && *self.module != *self.main_module {
+                    let overlaps = |m: &Method| {
+                        let arity = if m.variadic {
+                            specs.len() >= m.specs.len()
+                        } else {
+                            specs.len() == m.specs.len()
+                        };
+                        arity
+                            && m.specs
+                                .iter()
+                                .zip(&specs)
+                                .all(|(a, b)| self.spec_le(a, b) || self.spec_le(b, a))
+                    };
+                    if let Some(m) = ms
+                        .iter()
+                        .find(|m| &*m.module == crate::module::BASE && overlaps(m))
+                    {
+                        let mut base: Vec<String> = m.specs.iter().map(spec_name).collect();
+                        if m.variadic {
+                            base.push("...".into());
+                        }
+                        let q = match qualifier {
+                            Qualifier::Before => ":before",
+                            Qualifier::After => ":after",
+                            _ => ":around",
+                        };
+                        return Err(Diagnostic::runtime(
+                            format!(
+                                "{} の組み込みの `{}({})` に `{}` を重ねられるのは、実行するファイルだけです",
+                                crate::module::BASE,
+                                name,
+                                base.join(", "),
+                                q
+                            ),
+                            *line,
+                        ));
+                    }
+                }
                 // 同じ条件・同じ修飾子のメソッドは置き換える（REPL で定義し直せるように）
                 ms.retain(|m| !same(m));
                 ms.push(Method {

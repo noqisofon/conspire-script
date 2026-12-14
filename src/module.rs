@@ -73,8 +73,17 @@ pub fn run_main(it: &mut Interp, stmts: &[Stmt], tail: Option<&Expr>) -> R<Value
     let imported = {
         let env = it.globals.clone();
         let imports = it.imports.clone();
+        // 途中で失敗したら、この入力で入れた名前を全部取り消す（REPL で一部の名前だけ残らないように）
+        let saved_vars = imports.vars.borrow().clone();
+        let saved_funcs = imports.funcs.borrow().clone();
         let mut origins = std::mem::take(&mut it.main_origins);
+        let saved_origins = origins.clone();
         let r = process_imports(it, stmts, &dir, &imports, &mut origins, Some(&env));
+        if r.is_err() {
+            *imports.vars.borrow_mut() = saved_vars;
+            *imports.funcs.borrow_mut() = saved_funcs;
+            origins = saved_origins;
+        }
         it.main_origins = origins;
         r
     };
