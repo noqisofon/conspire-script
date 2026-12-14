@@ -529,3 +529,73 @@ fn unknown_type_suggests_case_variant() {
     let e = runtime_error("let n: Str = 1;");
     assert!(e.contains("`Str` という型はありません") && !e.contains("意図"), "{e}");
 }
+
+#[test]
+fn call_next_method_validates_replaced_args() {
+    // 組み込みメソッドに対して型の合わない引数を渡してもパニックせず実行時エラー
+    let e = runtime_error("method length :around (s: String) { callNextMethod(123) } 'abc'.length;");
+    assert!(e.contains("callNextMethod"), "{e}");
+
+    // レコードのアクセサに対して型の合わない引数を渡してもパニックしない
+    let e = runtime_error(
+        "record Bird { name: String }
+         record Piyo : Bird { size: Integer }
+         method name(p: Piyo) { callNextMethod(123) }
+         Piyo { name: 'a', size: 1 }.name;",
+    );
+    assert!(e.contains("callNextMethod"), "{e}");
+
+    // ユーザー定義の次のメソッドの型条件も守る
+    let e = runtime_error(
+        "method f(x: Number) { x + 1 }
+         method f(x: Integer) { callNextMethod('oops') }
+         f(1);",
+    );
+    assert!(e.contains("callNextMethod"), "{e}");
+
+    // 引数の個数が合わない場合も実行時エラー
+    let e = runtime_error("method length :around (s: String) { callNextMethod('a', 'b') } 'abc'.length;");
+    assert!(e.contains("callNextMethod"), "{e}");
+
+    // `:before` の副作用が走る前に引数の型を確かめる
+    let src = "
+        let! ran = false;
+        method g :around (x: Integer) { callNextMethod('bad') }
+        method g :before (x: Any) { ran = true; }
+        method g(x: Integer) { x }
+        g(1);
+    ";
+    let mut it = conspire::Interp::new("test.csp");
+    it.static_check = false;
+    assert!(conspire::run_source(&mut it, src).is_err());
+    assert_eq!(it.globals.lookup_var("ran").unwrap().repr(), "false");
+
+    // 型の合う差し替えは引き続き動く
+    assert_eq!(
+        run("method length :around (s: String) { callNextMethod('hello') } console.log('a'.length);"),
+        "5\n"
+    );
+}
+
+#[test]
+fn range_rejects_huge_bigint_span() {
+    assert!(runtime_error("range(0, expt(10, 30));").contains("大きすぎます"));
+    assert_eq!(run("console.log(range(10, 5));"), "[]\n");
+}
+
+#[test]
+fn positive_and_negative_on_tiny_rationals() {
+    let src = "
+        let eps = 1 / expt(10, 400);
+        console.log(positive?(eps), negative?(eps), positive?(-eps), negative?(-eps));
+        console.log(positive?(0), negative?(0), positive?(0.0), negative?(-0.0));
+    ";
+    assert_eq!(run(src), "true false false true\nfalse false false false\n");
+}
+
+#[test]
+fn constable_render_handles_zero_col_with_hint() {
+    let d = conspire::diag::Diagnostic::new(Code::LetReassign, 1, 0, 1).arg("x");
+    let rendered = d.render_constable("test.csp", "x = 1;");
+    assert!(rendered.contains("ヒント:"), "{rendered}");
+}

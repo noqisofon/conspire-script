@@ -44,6 +44,11 @@ fn msg(d: &Diagnostic) -> String {
     d.args.join(" ")
 }
 
+/// ConspireScript の文字列リテラルに埋め込むパス（Windows の `\` がエスケープ扱いされないよう `/` にする）
+fn import_spec(p: &Path) -> String {
+    p.to_str().unwrap().replace('\\', "/")
+}
+
 // ---------------------------------------------------------------- 基本
 
 #[test]
@@ -468,7 +473,7 @@ fn who_names_the_defining_module() {
 fn repl_can_import() {
     let dir = files("repl", &[("lib.csp", "export function f() { 'lib' }")]);
     let mut it = Interp::new("repl");
-    let path = dir.join("lib").to_str().unwrap().to_string();
+    let path = import_spec(&dir.join("lib"));
     let v = eval_repl(&mut it, &format!("import '{}';\nf()", path))
         .unwrap()
         .unwrap();
@@ -478,7 +483,7 @@ fn repl_can_import() {
     // 前の入力で定義した名前とぶつかる import はエラー
     let dir2 = files("repl2", &[("other.csp", "export function g() { 1 }")]);
     eval_repl(&mut it, "function g() { 2 }").unwrap();
-    let other = dir2.join("other").to_str().unwrap().to_string();
+    let other = import_spec(&dir2.join("other"));
     let Err(d) = eval_repl(&mut it, &format!("import '{}';", other)) else {
         panic!("エラーを期待しました");
     };
@@ -683,7 +688,7 @@ fn failed_repl_import_leaves_no_names() {
             ("c.csp", "export function clash() { 'c' }"),
         ],
     );
-    let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    let p = |n: &str| import_spec(&dir.join(n));
     let mut it = Interp::new("repl");
     let src = format!("import '{}';\nimport '{}';\nimport '{}';", p("a"), p("b"), p("c"));
     assert!(eval_repl(&mut it, &src).is_err());
@@ -695,4 +700,27 @@ fn failed_repl_import_leaves_no_names() {
         .unwrap()
         .unwrap();
     assert_eq!(v.repr(), "'a'");
+}
+
+#[test]
+fn reimporting_same_module_with_primitive_exports_succeeds() {
+    let dir = files(
+        "reimport-prim",
+        &[
+            (
+                "a.csp",
+                "export let N = 42;\nexport let S = 'ok';\nexport let B = true;\nexport let V = void;\nexport let C = console;",
+            ),
+            ("b.csp", "export let N = 42;\nexport let C = console;"),
+            (
+                "ok.csp",
+                "import 'a';\nimport './a';\nimport 'a' { N, S, C };\nconsole.log(N, S, B, V);",
+            ),
+            ("clash-num.csp", "import 'a' { N };\nimport 'b' { N };"),
+            ("clash-console.csp", "import 'a' { C };\nimport 'b' { C };"),
+        ],
+    );
+    assert_eq!(run(&dir, "ok.csp"), "42 ok true void\n");
+    fails(&dir, "clash-num.csp", Code::Module);
+    fails(&dir, "clash-console.csp", Code::Module);
 }

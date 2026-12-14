@@ -347,10 +347,13 @@ impl Diagnostic {
                     out.push_str(&format!("  もしかして: `{}`\n", s));
                 }
                 if let Some(h) = self.code.hint() {
-                    let src_after = text
-                        .chars()
-                        .skip(self.col as usize - 1 + self.len as usize)
-                        .collect::<String>();
+                    let src_after = if self.col > 0 {
+                        text.chars()
+                            .skip(self.col as usize - 1 + self.len as usize)
+                            .collect::<String>()
+                    } else {
+                        String::new()
+                    };
                     let h = self.fill(h).replace("{src}", src_after.trim());
                     out.push_str(&format!("  ヒント: {}\n", h));
                 }

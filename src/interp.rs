@@ -422,9 +422,31 @@ impl Interp {
         }
     }
 
+    fn check_method_args(&self, g: &Generic, m: &Method, args: &[Value], line: u32) -> R<()> {
+        if self.applicable(m, args) {
+            return Ok(());
+        }
+        let tys: Vec<String> = args.iter().map(|a| self.type_of(a).name.clone()).collect();
+        let mut expected: Vec<String> = m.specs.iter().map(spec_name).collect();
+        if m.variadic {
+            expected.push("...".into());
+        }
+        Err(Diagnostic::runtime(
+            format!(
+                "callNextMethod の引数 `{}({})` が次のメソッド `{}({})` と合いません",
+                g.name,
+                tys.join(", "),
+                g.name,
+                expected.join(", "),
+            ),
+            line,
+        ))
+    }
+
     /// before / after / around 付きの呼び出し（CLOS の標準メソッド結合）
     fn run_next(&mut self, ctx: &NextMethod, args: Vec<Value>, line: u32) -> R<Value> {
         if let Some((first, rest)) = ctx.arounds.split_first() {
+            self.check_method_args(&ctx.generic, first, &args, line)?;
             let next = Gc::new(NextMethod {
                 generic: ctx.generic.clone(),
                 args: args.clone(),
@@ -435,9 +457,6 @@ impl Interp {
             });
             return self.invoke(first, args, Some(next), line);
         }
-        for b in &ctx.befores {
-            self.invoke(b, args.clone(), None, line)?;
-        }
         let (first, rest) = match ctx.primaries.split_first() {
             Some(x) => x,
             None => {
@@ -447,6 +466,17 @@ impl Interp {
                 ));
             }
         };
+        // `:before` の副作用が走る前に、これから呼ぶメソッドすべてに引数が合うか確かめる
+        for b in &ctx.befores {
+            self.check_method_args(&ctx.generic, b, &args, line)?;
+        }
+        self.check_method_args(&ctx.generic, first, &args, line)?;
+        for a in &ctx.afters {
+            self.check_method_args(&ctx.generic, a, &args, line)?;
+        }
+        for b in &ctx.befores {
+            self.invoke(b, args.clone(), None, line)?;
+        }
         let next = if rest.is_empty() {
             None
         } else {
