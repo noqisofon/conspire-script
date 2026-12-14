@@ -200,4 +200,9 @@ pub enum Stmt {
         line: u32,
     },
     Expr(Expr),
+    /// `@unchecked("理由") 文`：中の静的検査を止め、実行時の検査に任せる
+    Unchecked {
+        reason: String,
+        stmt: Box<Stmt>,
+    },
 }

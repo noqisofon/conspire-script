@@ -40,6 +40,9 @@ pub struct Parser {
 
 type PResult<T> = Result<T, Diagnostic>;
 
+/// 知っている注釈。打ち間違い（`@uncheked`）を黙って読み飛ばさないよう、これ以外はエラーにする
+const KNOWN_DECORATORS: &[&str] = &["alibi", "unchecked"];
+
 /// 測った断片：元の列で何トークンぶんだったかと、展開を終えたトークン
 type Measured = (usize, Vec<Token>);
 
@@ -236,10 +239,14 @@ impl Parser {
         })
     }
 
-    fn skip_decorators(&mut self) -> PResult<()> {
-        // `@alibi("...")` は M0 では読み飛ばす
-        while self.eat(&Tok::At) {
-            self.ident("注釈の名前")?;
+    /// 注釈を読む。`@unchecked("理由")` があれば理由を返す。
+    /// ほかの注釈（profiler 向けの `@alibi` など）は今は読み飛ばす
+    fn decorators(&mut self) -> PResult<Option<String>> {
+        let mut unchecked = None;
+        while self.check(&Tok::At) {
+            let at = self.advance();
+            let name = self.ident("注釈の名前")?;
+            let mut reason = String::new();
             if self.check(&Tok::LParen) {
                 let mut depth = 0;
                 loop {
@@ -251,17 +258,68 @@ impl Parser {
                                 break;
                             }
                         }
+                        Tok::Str(s) if depth == 1 && reason.is_empty() => reason = s.to_string(),
                         Tok::Eof => return self.err("`)` が必要です"),
                         _ => {}
                     }
                 }
             }
+            let plain = crate::macros::strip_marks_in(&name);
+            if !KNOWN_DECORATORS.contains(&plain.as_str()) {
+                return Err(Diagnostic::syntax(
+                    &format!(
+                        "`@{}` という注釈は知りません（使えるのは {}）",
+                        plain,
+                        KNOWN_DECORATORS
+                            .iter()
+                            .map(|d| format!("`@{}`", d))
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    ),
+                    at.line,
+                    at.col,
+                ));
+            }
+            if plain == "unchecked" {
+                if reason.trim().is_empty() {
+                    return Err(Diagnostic::syntax(
+                        "`@unchecked` には理由を書いてください（`@unchecked(\"理由\")`）",
+                        at.line,
+                        at.col,
+                    ));
+                }
+                unchecked = Some(reason);
+            }
         }
-        Ok(())
+        Ok(unchecked)
     }
 
     fn statement(&mut self) -> PResult<StmtOrTail> {
-        self.skip_decorators()?;
+        let at = self.cur().clone();
+        match self.decorators()? {
+            None => self.statement_body(),
+            Some(reason) => match self.statement_body()? {
+                StmtOrTail::Stmt(s) => Ok(StmtOrTail::Stmt(Stmt::Unchecked {
+                    reason,
+                    stmt: Box::new(s),
+                })),
+                // `@unchecked("…") { ... }` のようにブロックで終わる式は、後ろに文が続くなら文として扱う
+                StmtOrTail::Tail(e) if ends_with_block(&e) && !self.check(&Tok::RBrace) && !self.check(&Tok::Eof) => {
+                    Ok(StmtOrTail::Stmt(Stmt::Unchecked {
+                        reason,
+                        stmt: Box::new(Stmt::Expr(e)),
+                    }))
+                }
+                StmtOrTail::Tail(_) => Err(Diagnostic::syntax(
+                    "`@unchecked` は文の前に書いてください（ブロックの最後の式には付けられません。`;` を付けるか `let` で受けてください）",
+                    at.line,
+                    at.col,
+                )),
+            },
+        }
+    }
+
+    fn statement_body(&mut self) -> PResult<StmtOrTail> {
         let t = self.cur().clone();
         match t.tok {
             Tok::Let | Tok::LetBang => {

@@ -44,6 +44,7 @@ Rust（stable）が必要です。
 cargo run -- examples/piyo.csp              # 実行
 cargo run -- examples/macros.csp            # マクロと corpse の class
 cargo run -- --check=constable main.csp     # 巡査に詳しく事情を聞く
+cargo run -- --unchecked main.csp           # 実行前の静的検査を飛ばす（実行時の検査は残る）
 cargo run -- --repl                         # conspire> で対話
 cargo run -- interrogate C0001              # エラー番号の説明
 cargo test
