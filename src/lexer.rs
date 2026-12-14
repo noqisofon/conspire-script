@@ -333,7 +333,7 @@ impl<'a> Lexer<'a> {
             "typeof" | "instanceof" => return Err(Diagnostic::new(Code::TypeofInstanceof, line, col, len).arg(&s)),
             "null" | "undefined" => return Err(Diagnostic::new(Code::NullUndefined, line, col, len).arg(&s)),
             "this" => return Err(Diagnostic::new(Code::This, line, col, len)),
-            "class" => return Err(Diagnostic::new(Code::Class, line, col, len)),
+            // `class` は corpse のマクロ。マクロがなければパーサーが C0013 にする
             _ => Tok::Ident(s),
         };
         Ok(Token { tok, line, col })

@@ -16,6 +16,7 @@ JS には一切触れずに、JS っぽく書けます。
 - 数値塔あり（整数は自動で多倍長に、分数は Rational のまま）
 - truthy / falsy はなく、`if` の条件は `Boolean` だけ
 - オブジェクトはレコード＋総称関数。クラスが欲しければ corpse（なんちゃって CLOS）を
+- 衛生的マクロ（Rust の `macro_rules!` 方式）。corpse の `class` もマクロで書いてあります
 - サーバーで HTML を返し、画面は htmx に任せる。苦手な領域は最初から担当外
 
 ## ちょっとだけ
@@ -41,6 +42,7 @@ Rust（stable）が必要です。
 
 ```sh
 cargo run -- examples/piyo.csp              # 実行
+cargo run -- examples/macros.csp            # マクロと corpse の class
 cargo run -- --check=constable main.csp     # 巡査に詳しく事情を聞く
 cargo run -- --repl                         # conspire> で対話
 cargo run -- interrogate C0001              # エラー番号の説明

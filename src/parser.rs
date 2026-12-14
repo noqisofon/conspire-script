@@ -7,19 +7,30 @@
 use crate::ast::*;
 use crate::diag::{Code, Diagnostic};
 use crate::lexer::{Tok, Token};
+use crate::macros::{self, Binding, Bindings, Frag, MacroDef, MacroTable, Matcher, RepOp, Rule};
 use std::rc::Rc;
 
 pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    macros: Rc<MacroTable>,
+    /// マクロの展開で増えたトークンの数（元の列での位置を求めるのに使う）
+    delta: isize,
+    /// 展開した場所（位置, 書き出したトークンの数）
+    splices: Vec<(usize, usize)>,
+    /// 断片（`$x:expr` など）を読めなかったときのエラー。どの規則にも当てはまらないときに見せる
+    frag_err: Option<Diagnostic>,
 }
 
 type PResult<T> = Result<T, Diagnostic>;
 
 pub fn parse_program(toks: Vec<Token>) -> PResult<Vec<Stmt>> {
-    let mut p = Parser { toks, pos: 0 };
-    let (stmts, tail) = p.block_body(true)?;
-    let mut stmts = stmts;
+    parse_program_with(toks, MacroTable::new())
+}
+
+/// 定義済みのマクロを使って読む
+pub fn parse_program_with(toks: Vec<Token>, macros: Rc<MacroTable>) -> PResult<Vec<Stmt>> {
+    let (mut stmts, tail) = parse_repl_with(toks, macros)?;
     if let Some(e) = tail {
         stmts.push(Stmt::Expr(*e));
     }
@@ -28,8 +39,28 @@ pub fn parse_program(toks: Vec<Token>) -> PResult<Vec<Stmt>> {
 
 /// REPL 用：最後の式の値も返したいので、末尾の式を分けて返す
 pub fn parse_repl(toks: Vec<Token>) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
-    let mut p = Parser { toks, pos: 0 };
-    p.block_body(true)
+    parse_repl_with(toks, MacroTable::new())
+}
+
+pub fn parse_repl_with(toks: Vec<Token>, macros: Rc<MacroTable>) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
+    macros.expansions.set(0);
+    let mut p = Parser::new(toks, macros);
+    let (mut stmts, tail) = p.block_body(true)?;
+    // 衛生：印付きの名前を整理する。末尾の式も一緒に見るので、いったん文に入れる
+    let has_tail = tail.is_some();
+    if let Some(e) = tail {
+        stmts.push(Stmt::Expr(*e));
+    }
+    macros::hygiene(&mut stmts);
+    let tail = if has_tail {
+        match stmts.pop() {
+            Some(Stmt::Expr(e)) => Some(Box::new(e)),
+            _ => unreachable!(),
+        }
+    } else {
+        None
+    };
+    Ok((stmts, tail))
 }
 
 fn ends_with_block(e: &Expr) -> bool {
@@ -44,6 +75,17 @@ fn capitalized(s: &str) -> bool {
 }
 
 impl Parser {
+    fn new(toks: Vec<Token>, macros: Rc<MacroTable>) -> Parser {
+        Parser {
+            toks,
+            pos: 0,
+            macros,
+            delta: 0,
+            splices: Vec::new(),
+            frag_err: None,
+        }
+    }
+
     fn peek(&self) -> &Tok {
         &self.toks[self.pos].tok
     }
@@ -104,6 +146,13 @@ impl Parser {
         let mut stmts = Vec::new();
         loop {
             while self.eat(&Tok::Semi) {}
+            if self.expand_macro(false)? {
+                continue;
+            }
+            if self.at_macro_def() {
+                self.macro_def()?;
+                continue;
+            }
             if (top && self.check(&Tok::Eof)) || (!top && self.check(&Tok::RBrace)) {
                 return Ok((stmts, None));
             }
@@ -274,6 +323,9 @@ impl Parser {
                 self.advance();
                 let name = self.ident("モジュール名")?;
                 self.expect_semi()?;
+                if macros::strip(&name) == "corpse" {
+                    self.load_corpse()?;
+                }
                 Ok(StmtOrTail::Stmt(Stmt::Import { name, line: t.line }))
             }
             _ => {
@@ -762,6 +814,7 @@ impl Parser {
     }
 
     fn primary(&mut self, allow_rec: bool) -> PResult<Expr> {
+        while self.expand_macro(true)? {}
         let t = self.cur().clone();
         let mk = |kind| {
             Ok(Expr {
@@ -962,5 +1015,319 @@ fn tok_text(t: &Tok) -> &'static str {
         Tok::Pipe => "|",
         Tok::At => "@",
         _ => "?",
+    }
+}
+
+// ------------------------------------------------------------------ macros
+
+impl Parser {
+    /// 開いている括弧が閉じる位置（なければ Eof の位置）。マクロの引数はここを越えない
+    fn group_end(&self, from: usize) -> usize {
+        let mut depth = 0usize;
+        let mut i = from;
+        while i < self.toks.len() {
+            let t = &self.toks[i].tok;
+            if macros::is_open(t) {
+                depth += 1;
+            } else if macros::is_close(t) {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            } else if *t == Tok::Eof {
+                return i;
+            }
+            i += 1;
+        }
+        self.toks.len() - 1
+    }
+
+    fn at_macro_def(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(s) if macros::strip(s) == "macro")
+            && matches!(self.peek_at(1), Tok::Ident(_))
+            && *self.peek_at(2) == Tok::LBrace
+    }
+
+    /// `macro name { (パターン) => { テンプレート } ... }`
+    fn macro_def(&mut self) -> PResult<()> {
+        let t = self.advance();
+        let name = macros::strip(&self.ident("マクロの名前")?).to_string();
+        self.expect(&Tok::LBrace, "`{`")?;
+        let mut rules = Vec::new();
+        loop {
+            while self.eat(&Tok::Semi) || self.eat(&Tok::Comma) {}
+            if self.eat(&Tok::RBrace) {
+                break;
+            }
+            // パターンの外側の括弧は区切りにすぎない。`swap(a, b)` を受けるなら `{ ($a:ident, $b:ident) }`
+            if !macros::is_open(self.peek()) {
+                return self.err("マクロの規則は `( パターン ) => { テンプレート }` と書きます");
+            }
+            let close = self.close_of_here()?;
+            let matcher = macros::parse_matcher(&self.toks[self.pos + 1..close])?;
+            self.pos = close + 1;
+            self.expect(&Tok::Arrow, "`=>`")?;
+            if !macros::is_open(self.peek()) {
+                return self.err("テンプレートは `{ ... }` で囲んでください");
+            }
+            let close = self.close_of_here()?;
+            let template = macros::parse_template(&self.toks[self.pos + 1..close])?;
+            self.pos = close + 1;
+            let rule = Rule { matcher, template };
+            macros::check_rule(&rule).map_err(|mut d| {
+                if d.line == 0 {
+                    d.line = t.line;
+                    d.col = t.col;
+                }
+                d
+            })?;
+            rules.push(rule);
+        }
+        if rules.is_empty() {
+            return Err(Diagnostic::syntax(
+                &format!("マクロ `{}` に規則がありません", name),
+                t.line,
+                t.col,
+            ));
+        }
+        self.macros.define(MacroDef {
+            name,
+            rules,
+            line: t.line,
+        });
+        Ok(())
+    }
+
+    fn close_of_here(&self) -> PResult<usize> {
+        match macros::matching_close(&self.toks, self.pos) {
+            Some(c) => Ok(c),
+            None => self.err("括弧が閉じられていません"),
+        }
+    }
+
+    /// `import corpse;`：corpse のマクロ（`class`）を読み込む
+    fn load_corpse(&mut self) -> PResult<()> {
+        if self.macros.corpse_loaded.get() {
+            return Ok(());
+        }
+        self.macros.corpse_loaded.set(true);
+        let toks = crate::lexer::tokenize(macros::CORPSE_SRC)?;
+        let mut p = Parser::new(toks, self.macros.clone());
+        let (stmts, tail) = p.block_body(true)?;
+        debug_assert!(stmts.is_empty() && tail.is_none(), "corpse はマクロだけを定義する");
+        Ok(())
+    }
+
+    /// 今の位置がマクロの呼び出しなら一回だけ展開して true を返す。
+    ///
+    /// 式の位置（`in_expr`）では書き出しを `( )` で包み、`twice(1 + 2) * 2` の `* 2` が
+    /// 中に食い込まないようにする。文の頭では、後ろに演算子などが続いて式として使われて
+    /// いるときだけ包む（`class` のように文を書き出すマクロは包めない）
+    fn expand_macro(&mut self, in_expr: bool) -> PResult<bool> {
+        let t = self.cur().clone();
+        let Tok::Ident(name) = &t.tok else {
+            return Ok(false);
+        };
+        let Some(def) = self.macros.get(name) else {
+            if macros::strip(name) == "class" {
+                return Err(Diagnostic::new(Code::Class, t.line, t.col, 5));
+            }
+            return Ok(false);
+        };
+        let n = self.macros.expansions.get() + 1;
+        self.macros.expansions.set(n);
+        if n > macros::MAX_EXPANSIONS {
+            return Err(Diagnostic::syntax(
+                &format!(
+                    "マクロの展開が {} 回を超えました。`{}` の再帰が止まらないのかもしれません",
+                    macros::MAX_EXPANSIONS,
+                    def.name
+                ),
+                t.line,
+                t.col,
+            ));
+        }
+        let start = self.pos + 1;
+        let end = self.group_end(start);
+        self.frag_err = None;
+        let mut found = None;
+        for rule in &def.rules {
+            let mut binds = Bindings::new();
+            let mut i = start;
+            if self.match_seq(&rule.matcher, end, &mut i, &mut binds) {
+                found = Some((rule, binds, i));
+                break;
+            }
+        }
+        let Some((rule, binds, stop)) = found else {
+            if let Some(e) = self.frag_err.take() {
+                return Err(e);
+            }
+            return Err(Diagnostic::syntax(
+                &format!("マクロ `{}` のどの規則にも当てはまりません", def.name),
+                t.line,
+                t.col,
+            ));
+        };
+        let mark = self.macros.fresh_mark();
+        let mut out = macros::transcribe(&rule.template, &binds, mark, t.line, t.col)?;
+        let continues = matches!(
+            self.toks[stop].tok,
+            Tok::Plus
+                | Tok::Minus
+                | Tok::Star
+                | Tok::Slash
+                | Tok::Percent
+                | Tok::Lt
+                | Tok::Gt
+                | Tok::Le
+                | Tok::Ge
+                | Tok::AndAnd
+                | Tok::OrOr
+                | Tok::Dot
+                | Tok::LParen
+                | Tok::LBracket
+                | Tok::Is
+                | Tok::With
+        );
+        if in_expr || continues {
+            let paren = |tok| Token {
+                tok,
+                line: t.line,
+                col: t.col,
+            };
+            out.insert(0, paren(Tok::LParen));
+            out.push(paren(Tok::RParen));
+        }
+        let (removed, added) = (stop - self.pos, out.len());
+        // 書き出しの範囲を覚える。もう通り過ぎた範囲は捨てる。前の書き出しの中で
+        // 展開したら、新しい範囲は前の範囲に含まれるので、前の範囲を伸び縮みさせるだけでよい
+        let pos = self.pos;
+        self.splices.retain(|&(s, m)| s + m > pos);
+        let mut inside = false;
+        for (s, m) in self.splices.iter_mut() {
+            if *s <= pos {
+                *m = (*m + added).saturating_sub(removed);
+                inside = true;
+            }
+        }
+        if !inside {
+            self.splices.push((pos, added));
+        }
+        self.toks.splice(pos..stop, out);
+        self.delta += added as isize - removed as isize;
+        Ok(true)
+    }
+
+    /// パターンを toks[*i..end] に当てる。当てはまれば *i を進めて true
+    fn match_seq(&mut self, ms: &[Matcher], end: usize, i: &mut usize, binds: &mut Bindings) -> bool {
+        for (k, m) in ms.iter().enumerate() {
+            match m {
+                Matcher::Tok(want) => {
+                    if *i < end && macros::tok_eq(&self.toks[*i].tok, want) {
+                        *i += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                Matcher::Frag(name, kind) => {
+                    let next_is_block = matches!(
+                        ms.get(k + 1),
+                        Some(Matcher::Tok(Tok::LBrace)) | Some(Matcher::Frag(_, Frag::Block))
+                    );
+                    let Some(n) = self.match_frag(*kind, *i, end, !next_is_block) else {
+                        return false;
+                    };
+                    let toks = self.toks[*i..*i + n].to_vec();
+                    binds.insert(name.clone(), Binding::One(toks, *kind == Frag::Expr));
+                    *i += n;
+                }
+                Matcher::Rep(inner, sep, op) => {
+                    let mut iters = Vec::new();
+                    loop {
+                        let save = *i;
+                        if !iters.is_empty() {
+                            if let Some(s) = sep {
+                                if *i < end && macros::tok_eq(&self.toks[*i].tok, s) {
+                                    *i += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        let mut b = Bindings::new();
+                        if self.match_seq(inner, end, i, &mut b) && *i > save {
+                            iters.push(b);
+                        } else {
+                            *i = save;
+                            break;
+                        }
+                    }
+                    if *op == RepOp::Plus && iters.is_empty() {
+                        return false;
+                    }
+                    macros::collect_rep(inner, iters, binds);
+                }
+            }
+        }
+        true
+    }
+
+    /// 断片が toks[i..end] の頭から何トークンぶん当てはまるか
+    fn match_frag(&mut self, kind: Frag, i: usize, end: usize, allow_rec: bool) -> Option<usize> {
+        if i >= end {
+            return None;
+        }
+        let t = &self.toks[i].tok;
+        match kind {
+            Frag::Ident => matches!(t, Tok::Ident(_)).then_some(1),
+            Frag::Literal => match t {
+                Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::True | Tok::False | Tok::Void => Some(1),
+                Tok::Minus if i + 1 < end && matches!(self.toks[i + 1].tok, Tok::Int(_) | Tok::Float(_)) => Some(2),
+                _ => None,
+            },
+            Frag::Tt => {
+                if macros::is_open(t) {
+                    macros::matching_close(&self.toks[..end + 1], i).map(|c| c - i + 1)
+                } else if macros::is_close(t) || *t == Tok::Eof {
+                    None
+                } else {
+                    Some(1)
+                }
+            }
+            Frag::Expr | Frag::Type | Frag::Block => self.measure(kind, i, end, allow_rec),
+        }
+    }
+
+    /// 式・型・ブロックを読んでみて、元の列で何トークンぶんだったかを返す。
+    /// 中のマクロも展開しながら読むが、結果は捨てる（書き出した後でもう一度読む）
+    fn measure(&mut self, kind: Frag, i: usize, end: usize, allow_rec: bool) -> Option<usize> {
+        let mut toks = self.toks[i..end].to_vec();
+        let eof = self.toks[end].clone();
+        toks.push(Token {
+            tok: Tok::Eof,
+            line: eof.line,
+            col: eof.col,
+        });
+        let mut sub = Parser::new(toks, self.macros.clone());
+        let r = match kind {
+            Frag::Expr => sub.expr_with(allow_rec).map(|_| ()),
+            Frag::Type => sub.type_expr().map(|_| ()),
+            Frag::Block => sub.block().map(|_| ()),
+            _ => unreachable!(),
+        };
+        if let Err(e) = r {
+            if self.frag_err.is_none() {
+                self.frag_err = Some(e);
+            }
+            return None;
+        }
+        let stop = sub.pos;
+        // 中のマクロの書き出しの途中で終わったら、元の列での位置が決まらない
+        if sub.splices.iter().any(|&(s, m)| s < stop && stop < s + m) {
+            return None;
+        }
+        let raw = stop as isize - sub.delta;
+        (raw > 0).then_some(raw as usize)
     }
 }

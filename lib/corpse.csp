@@ -1,0 +1,35 @@
+// corpse：なんちゃって CLOS。
+//
+// `class` は言語に組み込まれたマジックではなく、ここで定義したマクロで
+// レコードと総称関数（record と method）に展開される。
+//
+//   class Piyo extends Bird {
+//     name: string;
+//     speak(self) { 'ぴよ！' }
+//   }
+//
+//   ↓
+//
+//   record Piyo : Bird { name: string }
+//   method speak(self: Piyo) { 'ぴよ！' }
+//
+// - フィールドを先に、メソッドを後に書く
+// - メソッドの最初の引数が受け手（this はない）。型注釈は class の名前になる
+
+macro class {
+  ($name:ident extends $parent:ident {
+     $($field:ident : $fty:type ;)*
+     $($meth:ident ( $self:ident $($rest:tt)* ) $body:block)*
+   }) => {
+    record $name : $parent { $($field : $fty),* }
+    $(method $meth($self : $name $($rest)*) $body)*
+  }
+
+  ($name:ident {
+     $($field:ident : $fty:type ;)*
+     $($meth:ident ( $self:ident $($rest:tt)* ) $body:block)*
+   }) => {
+    record $name { $($field : $fty),* }
+    $(method $meth($self : $name $($rest)*) $body)*
+  }
+}

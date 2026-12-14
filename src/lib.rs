@@ -5,6 +5,7 @@ pub mod builtins;
 pub mod diag;
 pub mod interp;
 pub mod lexer;
+pub mod macros;
 pub mod parser;
 pub mod value;
 
@@ -14,14 +15,14 @@ use value::Value;
 /// ソースを読んで実行する
 pub fn run_source(it: &mut Interp, src: &str) -> Result<(), diag::Diagnostic> {
     let toks = lexer::tokenize(src)?;
-    let prog = parser::parse_program(toks)?;
+    let prog = parser::parse_program_with(toks, it.macros.clone())?;
     it.run(&prog)
 }
 
 /// REPL：最後の式の値を返す（void なら None）
 pub fn eval_repl(it: &mut Interp, src: &str) -> Result<Option<Value>, diag::Diagnostic> {
     let toks = lexer::tokenize(src)?;
-    let (stmts, tail) = parser::parse_repl(toks)?;
+    let (stmts, tail) = parser::parse_repl_with(toks, it.macros.clone())?;
     let v = it.run_repl(&stmts, tail.as_deref())?;
     Ok(if matches!(v, Value::Void) { None } else { Some(v) })
 }
