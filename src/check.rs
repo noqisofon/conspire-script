@@ -856,14 +856,15 @@ impl<'a> Checker<'a> {
                 let vt = self.expr(value);
                 let mut found: Option<Var> = None;
                 // ブロックの中で後から `let` する名前に、その前で代入すると、実行時は外の変数に入る。
-                // その一番内側のブロックの外で、外の変数を注釈の型に戻す
+                // そのブロック（入れ子なら一番外側）の外で、外の変数を注釈の型に戻す
                 let mut later: Option<usize> = None;
                 for (i, f) in self.frames.iter().enumerate().rev() {
                     if let Some(v) = f.vars.get(name) {
                         found = Some(v.clone());
                         break;
                     }
-                    if f.declared.contains(name) && later.is_none() {
+                    // 入れ子で何重にも後から let! するなら、一番外側のブロックの外まで戻す
+                    if f.declared.contains(name) {
                         later = Some(i);
                     }
                 }

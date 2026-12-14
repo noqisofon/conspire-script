@@ -1004,5 +1004,11 @@ fn let_bang_narrowing_is_undone_where_it_can_change() {
         s.length;",
         Code::MaybeVoid,
     );
+    rejects(
+        "let! s: String | void = 'a';
+        { { s = void; let! s = 1; } let! s = 2; }
+        s.length;",
+        Code::MaybeVoid,
+    );
     rejects("let s = 'a'; { s = 'b'; let! s = 1; }", Code::LetReassign);
 }
