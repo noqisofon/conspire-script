@@ -483,47 +483,33 @@ impl Interp {
     // ------------------------------------------------------------- statements
 
     /// method / generic / record のアクセサを定義するとき、足す先の総称関数を探す。
-    /// 一番近い、その名前を持つスコープを見る。総称関数なら再利用し、
-    /// 変数や function ならエラーにする（黙って上書きしない）。
-    /// ただし変数に隠された総称関数（`let name = p.name;` のあとのアクセサ）には足せる。
+    /// 関数の名前空間だけを見るので、同じ名前の変数とはぶつからない。
+    /// 一番近い総称関数を再利用し、function ならエラーにする（黙って置き換えない）。
     fn lookup_generic_for_def(&self, name: &str, env: &Env, line: u32, pure: bool) -> R<Rc<Generic>> {
-        let mut cur = Some(env.clone());
-        while let Some(scope) = cur {
-            let found = scope.vars.borrow().get(name).map(|b| b.value.clone());
-            let hidden = scope.shadowed.borrow().get(name).cloned();
-            match (found, hidden) {
-                (Some(Value::Generic(g)), _) | (_, Some(Value::Generic(g))) => return Ok(g),
-                (Some(Value::Closure(_)), _) | (_, Some(Value::Closure(_))) => {
-                    return Err(Diagnostic::runtime(
-                        format!(
-                            "`{}` は function なので、総称関数にはできません。最初から generic で宣言してください",
-                            name
-                        ),
-                        line,
-                    ));
-                }
-                (Some(other), _) => {
-                    return Err(Diagnostic::runtime(
-                        format!(
-                            "`{}` はすでに変数（{}）として定義されているので、総称関数にはできません",
-                            name,
-                            self.type_of(&other).name
-                        ),
-                        line,
-                    ));
-                }
-                (None, _) => {}
+        match env.lookup_func(name) {
+            Some(Value::Generic(g)) => Ok(g),
+            Some(Value::Closure(_)) => Err(Diagnostic::runtime(
+                format!(
+                    "`{}` は function なので、総称関数にはできません。最初から generic で宣言してください",
+                    name
+                ),
+                line,
+            )),
+            Some(other) => Err(Diagnostic::runtime(
+                format!("`{}` は総称関数ではありません（{}）", name, self.type_of(&other).name),
+                line,
+            )),
+            None => {
+                let g = Rc::new(Generic {
+                    name: name.to_string(),
+                    methods: Default::default(),
+                    pure,
+                    line,
+                });
+                env.define_func(name, Value::Generic(g.clone()));
+                Ok(g)
             }
-            cur = scope.parent.clone();
         }
-        let g = Rc::new(Generic {
-            name: name.to_string(),
-            methods: Default::default(),
-            pure,
-            line,
-        });
-        env.define(name, Value::Generic(g.clone()), false);
-        Ok(g)
     }
 
     fn make_closure(
@@ -586,6 +572,12 @@ impl Interp {
                     Ok(false) => {
                         return Err(Diagnostic::new(Code::LetReassign, *line, *col, name.chars().count()).arg(name));
                     }
+                    Err(()) if env.lookup_func(name).is_some() => {
+                        return Err(Diagnostic::runtime(
+                            format!("`{}` は関数なので代入できません", name),
+                            *line,
+                        ));
+                    }
                     Err(()) => return Err(Diagnostic::runtime(format!("`{}` は定義されていません", name), *line)),
                 }
             }
@@ -608,7 +600,7 @@ impl Interp {
                 let mut cs = name.chars();
                 let first = cs.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
                 let setter = format!("set{}{}!", first, cs.as_str());
-                let f = env.lookup(&setter).ok_or_else(|| {
+                let f = env.lookup_func(&setter).ok_or_else(|| {
                     Diagnostic::runtime(format!("`{}` がないので `.{} =` で代入できません", setter, name), *line)
                 })?;
                 self.apply(f, vec![r, v], *line)?;
@@ -620,7 +612,16 @@ impl Interp {
                 line,
             } => {
                 let c = self.make_closure(name, params, body, env, *line, true)?;
-                env.define(name, Value::Closure(c), false);
+                if matches!(env.funcs.borrow().get(name), Some(Value::Generic(_))) {
+                    return Err(Diagnostic::runtime(
+                        format!(
+                            "`{}` は総称関数なので、function で置き換えられません。method を足してください",
+                            name
+                        ),
+                        *line,
+                    ));
+                }
+                env.define_func(name, Value::Closure(c));
             }
             Stmt::Generic {
                 name,
@@ -928,15 +929,22 @@ impl Interp {
             }
             ExprKind::Member { recv, name, args, .. } => {
                 let r = self.eval(recv, env)?;
-                let f = env.lookup_callable(name).ok_or_else(|| {
-                    Diagnostic::runtime(
-                        format!(
-                            "`{}` という関数はありません（`x.{}` は `{}(x)` の書き換えです）",
-                            name, name, name
-                        ),
-                        e.line,
-                    )
-                })?;
+                let f = match env.lookup_func(name) {
+                    Some(f) => f,
+                    None => {
+                        let msg = match env.lookup_var(name) {
+                            Some(v) if v.is_callable() => format!(
+                                "`{}` は変数です。`.` で呼べるのは function / generic / method で宣言した関数だけです。`{}(x)` と書いてください",
+                                name, name
+                            ),
+                            _ => format!(
+                                "`{}` という関数はありません（`x.{}` は `{}(x)` の書き換えです）",
+                                name, name, name
+                            ),
+                        };
+                        return Err(Diagnostic::runtime(msg, e.line));
+                    }
+                };
                 let mut all = Vec::with_capacity(args.len() + 1);
                 all.push(r);
                 for a in args {

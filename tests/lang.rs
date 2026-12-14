@@ -402,9 +402,37 @@ fn huge_rationals_convert_to_float() {
 }
 
 #[test]
-fn defining_a_method_does_not_overwrite_a_variable() {
-    assert!(runtime_error("let x = 5; method x(a: _) { a }").contains("変数"));
-    assert!(runtime_error("let size = 3; generic size(a);").contains("変数"));
+fn variables_and_functions_live_in_separate_namespaces() {
+    // 同じ名前の変数と総称関数は共存する
+    assert_eq!(run("let x = 5; method x(a: _) { a } console.log(x, 7.x());"), "5 7\n");
+    assert_eq!(run("let size = 3; generic size(a); console.log(size);"), "3\n");
+    // `let length = xs.length;` で組み込みの length は壊れない
+    assert_eq!(
+        run("let xs = [1, 2]; let length = xs.length; console.log(length, xs.length, 'abc'.length);"),
+        "2 2 3\n"
+    );
+    // 裸の名前は変数が先
+    assert!(runtime_error("let length = 2; length([1]);").contains("呼び出せません"));
+    // 関数を値として渡すのはそのまま
+    assert_eq!(run("console.log([1, 2, 3, 4].filter(even?), [1, 2].map(toString));"), "[2, 4] ['1', '2']\n");
+}
+
+#[test]
+fn dot_calls_only_see_declared_functions() {
+    let msg = runtime_error("let twice = x => x * 2; 3.twice();");
+    assert!(msg.contains("変数です"), "{}", msg);
+    assert_eq!(run("let twice = x => x * 2; console.log(twice(3));"), "6\n");
+    assert_eq!(run("function twice(x) { x * 2 } console.log(3.twice());"), "6\n");
+}
+
+#[test]
+fn functions_cannot_be_assigned() {
+    assert!(runtime_error("function f() { 1 } f = 2;").contains("関数なので代入できません"));
+}
+
+#[test]
+fn function_cannot_replace_a_generic() {
+    assert!(runtime_error("generic g(a); function g(a) { a }").contains("総称関数"));
 }
 
 #[test]

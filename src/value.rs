@@ -16,10 +16,14 @@ pub struct Binding {
     pub mutable: bool,
 }
 
+/// スコープは変数と関数の二本立て（Lisp-2 の折衷案）。
+///
+/// - `let`・引数・パターンの束縛・型の名前は**変数**
+/// - `function` / `generic` / `method`・レコードのアクセサは**関数**
+/// - `x.f` は関数だけを見る。裸の名前は、スコープごとに変数→関数の順で見る
 pub struct Scope {
     pub vars: RefCell<HashMap<String, Binding>>,
-    /// 同じスコープで変数に隠された総称関数・関数。`x.f` からはまだ見える
-    pub shadowed: RefCell<HashMap<String, Value>>,
+    pub funcs: RefCell<HashMap<String, Value>>,
     pub parent: Option<Env>,
 }
 
@@ -27,42 +31,41 @@ impl Scope {
     pub fn new(parent: Option<Env>) -> Env {
         Rc::new(Scope {
             vars: RefCell::new(HashMap::new()),
-            shadowed: RefCell::new(HashMap::new()),
+            funcs: RefCell::new(HashMap::new()),
             parent,
         })
     }
+    /// 裸の名前：スコープごとに変数を先に、なければ関数を見る
     pub fn lookup(&self, name: &str) -> Option<Value> {
         if let Some(b) = self.vars.borrow().get(name) {
             return Some(b.value.clone());
         }
+        if let Some(f) = self.funcs.borrow().get(name) {
+            return Some(f.clone());
+        }
         self.parent.as_ref().and_then(|p| p.lookup(name))
     }
-    /// `x.f` 用：呼び出せる値だけを探す（同じ名前の変数は飛ばす）
-    pub fn lookup_callable(&self, name: &str) -> Option<Value> {
+    /// 変数だけを見る
+    pub fn lookup_var(&self, name: &str) -> Option<Value> {
         if let Some(b) = self.vars.borrow().get(name) {
-            if b.value.is_callable() {
-                return Some(b.value.clone());
-            }
+            return Some(b.value.clone());
         }
-        if let Some(v) = self.shadowed.borrow().get(name) {
-            return Some(v.clone());
+        self.parent.as_ref().and_then(|p| p.lookup_var(name))
+    }
+    /// `x.f` 用：関数だけを見る
+    pub fn lookup_func(&self, name: &str) -> Option<Value> {
+        if let Some(f) = self.funcs.borrow().get(name) {
+            return Some(f.clone());
         }
-        self.parent.as_ref().and_then(|p| p.lookup_callable(name))
+        self.parent.as_ref().and_then(|p| p.lookup_func(name))
     }
     pub fn define(&self, name: &str, value: Value, mutable: bool) {
-        let callable = value.is_callable();
-        let old = self
-            .vars
+        self.vars
             .borrow_mut()
             .insert(name.to_string(), Binding { value, mutable });
-        if callable {
-            self.shadowed.borrow_mut().remove(name);
-        } else if let Some(old) = old {
-            // `let name = p.name;` でアクセサ `name` を消さない
-            if old.value.is_callable() {
-                self.shadowed.borrow_mut().insert(name.to_string(), old.value);
-            }
-        }
+    }
+    pub fn define_func(&self, name: &str, value: Value) {
+        self.funcs.borrow_mut().insert(name.to_string(), value);
     }
     /// 代入。Ok(true) 成功 / Ok(false) let で宣言されている / Err 見つからない
     pub fn assign(&self, name: &str, value: Value) -> Result<bool, ()> {
