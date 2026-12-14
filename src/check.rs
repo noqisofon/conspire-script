@@ -326,7 +326,11 @@ impl<'a> Checker<'a> {
                 // REPL で前に定義したレコードのアクセサは、フィールドの型が分からない
                 ret: match (&m.imp, &m.ret) {
                     _ if around => None,
-                    (Imp::Accessor(_), _) => Some(Ty::Any),
+                    // import したレコードのアクセサは、定義したときに覚えたフィールドの型を使う
+                    (Imp::Accessor(i), _) => Some(match m.specs.first() {
+                        Some(Spec::Instance(t)) => self.field_ty(t, *i),
+                        _ => Ty::Any,
+                    }),
                     // 組み込みの戻り値の型（`indexOf` の `Integer | void` など）
                     (_, Some(specs)) => Some(specs.iter().map(|s| self.ty_of_spec(s)).reduce(join).unwrap_or(Ty::Any)),
                     _ => None,
@@ -334,6 +338,14 @@ impl<'a> Checker<'a> {
             });
         }
         Some(out)
+    }
+
+    /// 実行時の型が覚えているフィールドの型（分からなければ Any）
+    fn field_ty(&self, t: &Rc<TypeInfo>, i: usize) -> Ty {
+        match t.field_types.get(i) {
+            Some(specs) if !specs.is_empty() => specs.iter().map(|s| self.ty_of_spec(s)).reduce(join).unwrap_or(Ty::Any),
+            _ => Ty::Any,
+        }
     }
 
     fn ty_of_spec(&self, s: &Spec) -> Ty {
@@ -386,7 +398,14 @@ impl<'a> Checker<'a> {
                     // REPL で前に定義したレコードなど：フィールドの型は分からない
                     match self.it.globals.lookup_var(p) {
                         Some(Value::Type(t)) if t.fields.is_some() => {
-                            let f = t.fields.clone().unwrap().into_iter().map(|n| (n, Ty::Any)).collect();
+                            let f = t
+                                .fields
+                                .clone()
+                                .unwrap()
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, n)| (n, self.field_ty(&t, i)))
+                                .collect();
                             (Some(t), f)
                         }
                         _ => {
@@ -401,6 +420,7 @@ impl<'a> Checker<'a> {
             name: name.to_string(),
             parent,
             fields: None,
+            field_types: vec![],
             module: String::new(),
             line: 0,
         });
@@ -617,6 +637,7 @@ impl<'a> Checker<'a> {
 
     fn stmt(&mut self, s: &Stmt) {
         match s {
+            Stmt::Export { stmt, .. } => self.stmt(stmt),
             Stmt::Unchecked { stmt, .. } => {
                 self.quiet += 1;
                 self.stmt(stmt);
@@ -731,7 +752,12 @@ impl<'a> Checker<'a> {
                 }
                 match self.records.get(name) {
                     Some(Some((t, _))) => Ty::one(Atom::Inst(t.clone())),
-                    _ => Ty::Any,
+                    Some(None) => Ty::Any,
+                    // import したレコード（と REPL で前に定義したレコード）は実行時の型
+                    None => match self.named(name) {
+                        Some(t) if t.fields.is_some() => Ty::one(Atom::Inst(t)),
+                        _ => Ty::Any,
+                    },
                 }
             }
             ExprKind::Unary { op, expr } => {
@@ -928,6 +954,22 @@ impl<'a> Checker<'a> {
                 Some(Value::Generic(g)) => {
                     let ms = self.runtime_methods(&g).unwrap_or_default();
                     self.call_generic(name, &ms, exprs, tys, at)
+                }
+                // import した function：引数の数と注釈（実行時に確かめるもの）を見る
+                Some(Value::Closure(c)) => {
+                    if c.params.len() != tys.len() {
+                        let d = Diagnostic::new(Code::Arity, at.line, at.col, 1)
+                            .arg(name)
+                            .arg(&c.params.len().to_string())
+                            .arg(&tys.len().to_string());
+                        self.report(d);
+                        return Ty::Any;
+                    }
+                    for (i, (s, t)) in c.checks.iter().zip(tys).enumerate() {
+                        let p = self.ty_of_spec(s);
+                        self.check_fits(t, &p, exprs[i], &c.params[i].name);
+                    }
+                    Ty::Any
                 }
                 _ => Ty::Any,
             };
@@ -1247,7 +1289,7 @@ fn merge_facts(mut a: Vec<(String, Ty)>, b: Vec<(String, Ty)>) -> Vec<(String, T
 
 fn unwrap_unchecked(s: &Stmt) -> &Stmt {
     match s {
-        Stmt::Unchecked { stmt, .. } => unwrap_unchecked(stmt),
+        Stmt::Unchecked { stmt, .. } | Stmt::Export { stmt, .. } => unwrap_unchecked(stmt),
         other => other,
     }
 }
@@ -1321,7 +1363,7 @@ struct Collector<'c> {
 impl Collector<'_> {
     fn stmt(&mut self, s: &Stmt) {
         match s {
-            Stmt::Unchecked { stmt, .. } => self.stmt(stmt),
+            Stmt::Unchecked { stmt, .. } | Stmt::Export { stmt, .. } => self.stmt(stmt),
             Stmt::Let { value, .. } | Stmt::Assign { value, .. } => self.expr(value),
             Stmt::SetMember { recv, value, .. } => {
                 self.expr(recv);
@@ -1381,7 +1423,7 @@ struct FieldNames<'c>(&'c mut HashSet<String>);
 impl FieldNames<'_> {
     fn stmt(&mut self, s: &Stmt) {
         match s {
-            Stmt::Unchecked { stmt, .. } => self.stmt(stmt),
+            Stmt::Unchecked { stmt, .. } | Stmt::Export { stmt, .. } => self.stmt(stmt),
             Stmt::Record { fields, .. } => {
                 // 衝突したかどうかに関わらず集めると広すぎるが、安全側（Unknown が増えるだけ）
                 for f in fields {

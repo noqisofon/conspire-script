@@ -39,9 +39,22 @@ pub struct Types {
 
 pub struct Interp {
     pub types: Types,
+    /// conspire.base（どのファイルにも暗黙に import される）
     pub prelude: Env,
+    /// 今実行しているモジュールの一番外側の環境（実行するファイルなら、その環境）
     pub globals: Env,
-    pub module: String,
+    /// 今実行しているモジュールの名前（ファイルのパス）
+    pub module: Rc<str>,
+    /// 実行するファイル（REPL なら "repl"）の名前。conspire.base のメソッドを置き換えてよいのはここだけ
+    pub main_module: Rc<str>,
+    /// 実行するファイル（と REPL）が明示的に import した名前の環境。`globals` の親で、prelude の子
+    pub imports: Env,
+    /// 読み込んだモジュール（正規化したパス → モジュール）
+    pub modules: std::collections::HashMap<String, crate::module::Module>,
+    /// 読み込み中のモジュール（正規化したパス, 表示用の名前）。循環 import を見つける
+    pub loading: Vec<(String, String)>,
+    /// 実行するファイル（と REPL）の import の出どころ
+    pub main_origins: crate::module::Origins,
     /// テスト用：Some なら console.log の出力をここに溜める
     pub captured: Option<String>,
     /// 定義済みのマクロ（REPL では入力をまたいで使える）
@@ -56,7 +69,12 @@ pub struct Interp {
 /// 呼び出し側が `live::collect()` を呼ぶ必要はない
 impl Drop for Interp {
     fn drop(&mut self) {
-        for env in [&self.globals, &self.prelude] {
+        let mut envs = vec![self.globals.clone(), self.imports.clone(), self.prelude.clone()];
+        for m in std::mem::take(&mut self.modules).into_values() {
+            envs.push(m.env);
+            envs.push(m.imports);
+        }
+        for env in &envs {
             // 借用を外してから捨てる（捨てる途中で自動回収が走ってもよいように）
             let vars = std::mem::take(&mut *env.vars.borrow_mut());
             let funcs = std::mem::take(&mut *env.funcs.borrow_mut());
@@ -72,7 +90,8 @@ fn builtin_type(name: &str, parent: Option<&Rc<TypeInfo>>) -> Rc<TypeInfo> {
         name: name.to_string(),
         parent: parent.cloned(),
         fields: None,
-        module: "prelude".into(),
+        field_types: vec![],
+        module: crate::module::BASE.into(),
         line: 0,
     })
 }
@@ -110,12 +129,18 @@ impl Interp {
         };
         crate::value::live::install_collect_condition();
         let prelude = Scope::new(None);
-        let globals = Scope::new(Some(prelude.clone()));
+        let imports = Scope::new(Some(prelude.clone()));
+        let globals = Scope::new(Some(imports.clone()));
         let mut it = Interp {
             types,
             prelude,
             globals,
-            module: module.to_string(),
+            imports,
+            modules: Default::default(),
+            loading: vec![],
+            main_origins: Default::default(),
+            module: module.into(),
+            main_module: module.into(),
             captured: None,
             macros: crate::macros::MacroTable::new(),
             static_check: true,
@@ -346,9 +371,10 @@ impl Interp {
 
     fn call_closure(&mut self, c: Gc<Closure>, args: Vec<Value>, next: Option<Gc<NextMethod>>, line: u32) -> R<Value> {
         let env = self.bind_params(&c, args, line, next)?;
-        match self.eval_t(&c.body, &env)? {
+        match self.eval_t(&c.body, &env).map_err(|d| d.in_file(&c.module))? {
             Flow::Value(v) => Ok(v),
-            Flow::Tail(f, a, l) => self.apply(f, a, l),
+            // 本体の末尾で書いた呼び出しなので、そのエラーはこの関数のファイルのもの
+            Flow::Tail(f, a, l) => self.apply(f, a, l).map_err(|d| d.in_file(&c.module)),
         }
     }
 
@@ -435,13 +461,26 @@ impl Interp {
     /// 呼び出し。末尾呼び出しはここで回る。
     pub fn apply(&mut self, mut f: Value, mut args: Vec<Value>, mut line: u32) -> R<Value> {
         let mut next: Option<Gc<NextMethod>> = None;
+        // 末尾呼び出しで回っているときの、呼び出しを書いた関数のファイル。
+        // 引数の検査・ディスパッチ・組み込み関数のエラーは、呼び出しを書いた所のもの
+        let mut tail_from: Option<Rc<str>> = None;
+        macro_rules! at_caller {
+            ($e:expr) => {
+                $e.map_err(|d| match &tail_from {
+                    Some(m) => d.in_file(m),
+                    None => d,
+                })
+            };
+        }
         loop {
             match f {
                 Value::Closure(c) => {
-                    let env = self.bind_params(&c, args, line, next.take())?;
-                    match self.eval_t(&c.body, &env)? {
+                    let env = at_caller!(self.bind_params(&c, args, line, next.take()))?;
+                    // 本体の中のエラーは、関数を定義したファイルのもの
+                    match self.eval_t(&c.body, &env).map_err(|d| d.in_file(&c.module))? {
                         Flow::Value(v) => return Ok(v),
                         Flow::Tail(nf, na, nl) => {
+                            tail_from = Some(c.module.clone());
                             f = nf;
                             args = na;
                             line = nl;
@@ -449,7 +488,7 @@ impl Interp {
                     }
                 }
                 Value::Generic(g) => {
-                    let plan = self.dispatch(&g, &args, line)?;
+                    let plan = at_caller!(self.dispatch(&g, &args, line))?;
                     if plan.arounds.is_empty() && plan.befores.is_empty() && plan.afters.is_empty() {
                         let first = plan.primaries[0].clone();
                         match first.imp {
@@ -466,7 +505,7 @@ impl Interp {
                                 }
                                 f = Value::Closure(c);
                             }
-                            _ => return self.invoke(&first, args, None, line),
+                            _ => return at_caller!(self.invoke(&first, args, None, line)),
                         }
                     } else {
                         let ctx = NextMethod {
@@ -477,28 +516,28 @@ impl Interp {
                             primaries: plan.primaries,
                             afters: plan.afters,
                         };
-                        return self.run_next(&ctx, args, line);
+                        return at_caller!(self.run_next(&ctx, args, line));
                     }
                 }
-                Value::Native(_, n) => return n(self, &args, line),
+                Value::Native(_, n) => return at_caller!(n(self, &args, line)),
                 Value::Next(ctx) => {
                     let args = if args.is_empty() { ctx.args.clone() } else { args };
-                    return self.run_next(&ctx, args, line);
+                    return at_caller!(self.run_next(&ctx, args, line));
                 }
                 Value::Type(t) => {
-                    return Err(Diagnostic::runtime(
+                    return at_caller!(Err(Diagnostic::runtime(
                         format!(
                             "型は呼び出せません。`{}.new(...)` か `{} {{ ... }}` を使ってください",
                             t.name, t.name
                         ),
                         line,
-                    ));
+                    )));
                 }
                 other => {
-                    return Err(Diagnostic::runtime(
+                    return at_caller!(Err(Diagnostic::runtime(
                         format!("{} は呼び出せません", self.type_of(&other).name),
                         line,
-                    ));
+                    )));
                 }
             }
         }
@@ -524,16 +563,39 @@ impl Interp {
                 line,
             )),
             None => {
-                let g = Gc::new(Generic {
-                    name: name.to_string(),
-                    methods: Default::default(),
-                    pure,
-                    line,
-                });
+                let g = Generic::new(name, pure, line, self.module.clone());
                 env.define_func(name, Value::Generic(g.clone()));
                 Ok(g)
             }
         }
+    }
+
+    /// レコードのフィールドの型（静的検査用）。分からなければ空。
+    /// 自分自身を指す型は、まだ定義していない（または REPL の古い定義を指してしまう）ので分からない扱いにする
+    fn field_specs(&self, ty: &TypeExpr, own: &str, env: &Env) -> Vec<Spec> {
+        fn mentions(t: &TypeExpr, own: &str) -> bool {
+            match t {
+                TypeExpr::Named(n) => n == own,
+                TypeExpr::Apply(n, args) => n == own || args.iter().any(|a| mentions(a, own)),
+                TypeExpr::Union(alts) => alts.iter().any(|a| mentions(a, own)),
+                TypeExpr::Any | TypeExpr::Void => false,
+            }
+        }
+        if mentions(ty, own) {
+            return vec![];
+        }
+        let alts: Vec<&TypeExpr> = match ty {
+            TypeExpr::Union(alts) => alts.iter().collect(),
+            other => vec![other],
+        };
+        let mut out = vec![];
+        for a in alts {
+            match self.spec_of(a, env, 0) {
+                Ok(s) => out.push(s),
+                Err(_) => return vec![],
+            }
+        }
+        out
     }
 
     fn make_closure(
@@ -561,6 +623,7 @@ impl Interp {
             env: env.clone(),
             line,
             checks,
+            module: self.module.clone(),
         }))
     }
 
@@ -672,13 +735,79 @@ impl Interp {
                     .collect::<R<Vec<_>>>()?;
                 let c = self.make_closure(name, params, body, env, *line, false)?;
                 let mut ms = g.methods.borrow_mut();
-                // 同じ条件・同じ修飾子のメソッドは置き換える（REPL で定義し直せるように）
-                ms.retain(|m| {
-                    !(std::mem::discriminant(&m.qualifier) == std::mem::discriminant(qualifier)
+                let same = |m: &Method| {
+                    std::mem::discriminant(&m.qualifier) == std::mem::discriminant(qualifier)
                         && m.specs.len() == specs.len()
                         && !m.variadic
-                        && m.specs.iter().zip(&specs).all(|(a, b)| same_spec(a, b)))
-                });
+                        && m.specs.iter().zip(&specs).all(|(a, b)| same_spec(a, b))
+                };
+                // 別のモジュールが定義した同じ条件のメソッドは置き換えない（黙って横取りしない）。
+                // conspire.base の組み込みのメソッドを置き換えられるのは、実行するファイル（と REPL）だけ。
+                // import されるモジュールが置き換えると、import した側の知らないうちに組み込みの意味が変わるため
+                if let Some(m) = ms.iter().find(|m| {
+                    same(m)
+                        && *m.module != *self.module
+                        && (&*m.module != crate::module::BASE || *self.module != *self.main_module)
+                }) {
+                    let specs: Vec<String> = specs.iter().map(spec_name).collect();
+                    let what = if &*m.module == crate::module::BASE {
+                        format!("{} の組み込み。置き換えられるのは実行するファイルだけです", m.module)
+                    } else {
+                        m.module.to_string()
+                    };
+                    return Err(Diagnostic::runtime(
+                        format!(
+                            "`{}({})` のメソッドは別のモジュール（{}）で定義されています",
+                            name,
+                            specs.join(", "),
+                            what
+                        ),
+                        *line,
+                    ));
+                }
+                // `:around` / `:before` / `:after` は組み込みのメソッドより先に（または前後に）走るので、
+                // 置き換えと同じく組み込みの挙動を変えられる。実行するファイル（と REPL）以外では、
+                // 当てはまる引数が組み込みのメソッドと重なる修飾子つきのメソッドを足せない
+                if !matches!(qualifier, Qualifier::Primary) && *self.module != *self.main_module {
+                    let overlaps = |m: &Method| {
+                        let arity = if m.variadic {
+                            specs.len() >= m.specs.len()
+                        } else {
+                            specs.len() == m.specs.len()
+                        };
+                        arity
+                            && m.specs
+                                .iter()
+                                .zip(&specs)
+                                .all(|(a, b)| self.spec_le(a, b) || self.spec_le(b, a))
+                    };
+                    if let Some(m) = ms
+                        .iter()
+                        .find(|m| &*m.module == crate::module::BASE && overlaps(m))
+                    {
+                        let mut base: Vec<String> = m.specs.iter().map(spec_name).collect();
+                        if m.variadic {
+                            base.push("...".into());
+                        }
+                        let q = match qualifier {
+                            Qualifier::Before => ":before",
+                            Qualifier::After => ":after",
+                            _ => ":around",
+                        };
+                        return Err(Diagnostic::runtime(
+                            format!(
+                                "{} の組み込みの `{}({})` に `{}` を重ねられるのは、実行するファイルだけです",
+                                crate::module::BASE,
+                                name,
+                                base.join(", "),
+                                q
+                            ),
+                            *line,
+                        ));
+                    }
+                }
+                // 同じ条件・同じ修飾子のメソッドは置き換える（REPL で定義し直せるように）
+                ms.retain(|m| !same(m));
                 ms.push(Method {
                     specs,
                     variadic: false,
@@ -686,6 +815,7 @@ impl Interp {
                     imp: Imp::Closure(c),
                     line: *line,
                     ret: None,
+                    module: self.module.clone(),
                 });
             }
             Stmt::Record {
@@ -694,15 +824,17 @@ impl Interp {
                 fields,
                 line,
             } => {
-                let (parent_ty, mut all_fields) = match parent {
+                let (parent_ty, mut all_fields, mut field_types) = match parent {
                     Some(p) => {
                         let pt = self.resolve_type(p, env, *line)?;
                         let pf = pt.fields.clone().ok_or_else(|| {
                             Diagnostic::runtime(format!("`{}` はレコードではないので親にできません", p), *line)
                         })?;
-                        (pt, pf)
+                        let mut pft = pt.field_types.clone();
+                        pft.resize(pf.len(), vec![]);
+                        (pt, pf, pft)
                     }
-                    None => (self.types.record.clone(), vec![]),
+                    None => (self.types.record.clone(), vec![], vec![]),
                 };
                 let inherited = all_fields.len();
                 for f in fields {
@@ -713,12 +845,14 @@ impl Interp {
                         ));
                     }
                     all_fields.push(f.name.clone());
+                    field_types.push(self.field_specs(&f.ty, name, env));
                 }
                 let ty = Rc::new(TypeInfo {
                     name: name.clone(),
                     parent: Some(parent_ty),
                     fields: Some(all_fields.clone()),
-                    module: self.module.clone(),
+                    field_types,
+                    module: self.module.to_string(),
                     line: *line,
                 });
                 env.define(name, Value::Type(ty.clone()), false);
@@ -732,19 +866,13 @@ impl Interp {
                         imp: Imp::Accessor(i),
                         line: *line,
                         ret: None,
+                        module: self.module.clone(),
                     });
                 }
             }
-            Stmt::Import { name, line } => match name.as_str() {
-                // M0 では corpse の method 修飾子と interrogate の WHAT / WHERE は最初から使える
-                "corpse" | "interrogate" => {}
-                other => {
-                    return Err(Diagnostic::runtime(
-                        format!("モジュール `{}` はまだありません", other),
-                        *line,
-                    ));
-                }
-            },
+            // import は実行の前に読み込んである（module.rs）
+            Stmt::Import { .. } => {}
+            Stmt::Export { stmt, .. } => self.exec(stmt, env)?,
             Stmt::Expr(e) => {
                 self.eval(e, env)?;
             }
@@ -1181,6 +1309,14 @@ pub fn spec_name(s: &Spec) -> String {
         Spec::Instance(t) => t.name.clone(),
         Spec::TypeOf(t) => format!("Type[{}]", t.name),
     }
+}
+
+/// 同じ条件・同じ修飾子のメソッドか（どちらを呼ぶか決められない）
+pub fn same_method(a: &Method, b: &Method) -> bool {
+    std::mem::discriminant(&a.qualifier) == std::mem::discriminant(&b.qualifier)
+        && a.specs.len() == b.specs.len()
+        && a.variadic == b.variadic
+        && a.specs.iter().zip(&b.specs).all(|(x, y)| same_spec(x, y))
 }
 
 fn same_spec(a: &Spec, b: &Spec) -> bool {

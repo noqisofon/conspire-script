@@ -1,15 +1,13 @@
 //! dossier（examples/dossier/）の HTML エスケープと最小記法のテスト。
 //!
-//! モジュールがまだ無いので、dossier.csp → テストのコード、の順に連結して実行する。
-//! 静的検査も通ること（`run_capture` は検査つき）を合わせて確かめる。
+//! テストのコードを examples/dossier/ に置いたものとして、`import 'dossier';` してから実行する。
+//! 静的検査も通ること（`run_capture_in` は検査つき）を合わせて確かめる。
 
-use conspire::run_capture;
-
-const DOSSIER: &str = include_str!("../examples/dossier/dossier.csp");
+use conspire::{run_capture_in, run_file_capture};
 
 fn run(src: &str) -> String {
-    let all = format!("{}\n{}", DOSSIER, src);
-    match run_capture(&all) {
+    let all = format!("import 'dossier';\n{}", src);
+    match run_capture_in("examples/dossier/test.csp", &all) {
         Ok(out) => out,
         Err(d) => panic!("失敗しました: {}", d.render_short("test.csp")),
     }
@@ -170,9 +168,23 @@ fn long_lines_do_not_overflow() {
 }
 
 #[test]
+fn only_exported_names_are_visible() {
+    // 下請けの関数（inline など）は export していないので見えない
+    let all = "import 'dossier';\nconsole.log(inlineHtml('a', '/'));";
+    assert!(run_capture_in("examples/dossier/test.csp", all).is_err());
+    // 名前を絞ると、絞った名前だけが見える
+    let all = "import 'dossier' { escapeHtml };\nconsole.log(escapeHtml('<'));";
+    assert_eq!(run_capture_in("examples/dossier/test.csp", all).unwrap(), "&lt;\n");
+    let all = "import 'dossier' { escapeHtml };\nconsole.log(wikiToHtml('a'));";
+    assert!(run_capture_in("examples/dossier/test.csp", all).is_err());
+}
+
+#[test]
 fn demo_page() {
-    let demo = include_str!("../examples/dossier/demo.csp");
-    let out = run(demo);
+    let out = match run_file_capture("examples/dossier/demo.csp") {
+        Ok(out) => out,
+        Err(d) => panic!("失敗しました: {}", d.render_short("demo.csp")),
+    };
     assert!(
         out.starts_with("<h1>ぴよの調書</h1>\n<p>ぴよは <strong>壁</strong> にぶつかった。\n"),
         "{}",

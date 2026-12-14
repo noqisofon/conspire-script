@@ -195,9 +195,19 @@ pub enum Stmt {
         fields: Vec<Param>,
         line: u32,
     },
+    /// `import corpse;` / `import 'honi';` / `import 'honi' { find };`
     Import {
-        name: String,
+        module: ModRef,
+        /// `{ ... }` で絞った名前（名前, 行, 桁）。None なら公開名を全部
+        names: Option<Vec<(String, u32, u32)>>,
         line: u32,
+        col: u32,
+    },
+    /// `export 文`：モジュールの一番外側の定義を公開する
+    Export {
+        stmt: Box<Stmt>,
+        line: u32,
+        col: u32,
     },
     Expr(Expr),
     /// `@unchecked("理由") 文`：中の静的検査を止め、実行時の検査に任せる
@@ -205,4 +215,23 @@ pub enum Stmt {
         reason: String,
         stmt: Box<Stmt>,
     },
+}
+
+/// import するモジュール
+#[derive(Debug, Clone)]
+pub enum ModRef {
+    /// 標準ライブラリ：`import corpse;`、`import conspire.base;`
+    Std(String),
+    /// ファイル：`import 'honi';`（import を書いたファイルから見た `honi.csp`）
+    File(String),
+}
+
+impl ModRef {
+    /// エラーメッセージ用の名前
+    pub fn display(&self) -> String {
+        match self {
+            ModRef::Std(n) => n.clone(),
+            ModRef::File(p) => format!("'{}'", p),
+        }
+    }
 }

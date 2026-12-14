@@ -14,6 +14,7 @@ use dumpster::{TraceWith, Visitor};
 
 pub type Env = Gc<Scope>;
 
+#[derive(Clone)]
 pub struct Binding {
     pub value: Value,
     pub mutable: bool,
@@ -93,6 +94,9 @@ pub struct TypeInfo {
     pub parent: Option<Rc<TypeInfo>>,
     /// レコードならフィールド名
     pub fields: Option<Vec<String>>,
+    /// レコードならフィールドの型（静的検査が使う。候補の union、空なら分からない）。
+    /// 自分自身や後から定義される型は指さない（`Rc` の循環を作らない）ので、そういう所は分からない扱い
+    pub field_types: Vec<Vec<Spec>>,
     pub module: String,
     pub line: u32,
 }
@@ -149,6 +153,8 @@ pub struct Closure {
     pub line: u32,
     /// `function` の引数の型注釈（実行時に確かめる）。空なら確かめない
     pub checks: Vec<Spec>,
+    /// 定義したモジュール（エラーの場所と `.WHO` に使う）
+    pub module: Rc<str>,
 }
 
 pub type NativeFn = fn(&mut crate::interp::Interp, &[Value], u32) -> Result<Value, crate::diag::Diagnostic>;
@@ -183,6 +189,8 @@ pub struct Method {
     pub line: u32,
     /// 戻り値の型（組み込み用。候補の union）。静的検査が使う。`None` は分からない
     pub ret: Option<Vec<Spec>>,
+    /// 定義したモジュール。別のモジュールが同じ条件のメソッドを足したらエラーにする
+    pub module: Rc<str>,
 }
 
 pub struct Generic {
@@ -190,6 +198,20 @@ pub struct Generic {
     pub methods: RefCell<Vec<Method>>,
     pub pure: bool,
     pub line: u32,
+    /// 定義したモジュール
+    pub module: Rc<str>,
+}
+
+impl Generic {
+    pub fn new(name: &str, pure: bool, line: u32, module: Rc<str>) -> Gc<Generic> {
+        Gc::new(Generic {
+            name: name.to_string(),
+            methods: Default::default(),
+            pure,
+            line,
+            module,
+        })
+    }
 }
 
 /// `callNextMethod` の続き

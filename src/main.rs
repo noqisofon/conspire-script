@@ -103,6 +103,15 @@ fn real_main() -> i32 {
 }
 
 fn report(d: &diag::Diagnostic, file: &str, src: &str, constable: bool) {
+    // import したモジュールの中で起きたなら、そのファイルを見せる
+    let other;
+    let (file, src) = match d.file.as_deref() {
+        Some(f) if f.as_str() != file => {
+            other = std::fs::read_to_string(f).unwrap_or_default();
+            (f.as_str(), other.as_str())
+        }
+        _ => (file, src),
+    };
     if constable && !d.is_runtime() {
         eprintln!("{}", d.render_constable(file, src));
     } else {

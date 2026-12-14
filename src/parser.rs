@@ -36,6 +36,8 @@ pub struct Parser {
     base_depth: usize,
     /// 一回の展開の中で測った断片（規則を変えても同じ場所は測り直さない）
     frag_cache: HashMap<(usize, u8, bool), Option<Measured>>,
+    /// `{ }` の入れ子の深さ。`import` / `export` は 0（ファイルの一番外側）でだけ書ける
+    nested: usize,
 }
 
 type PResult<T> = Result<T, Diagnostic>;
@@ -113,6 +115,7 @@ impl Parser {
             nest: Vec::new(),
             base_depth: 0,
             frag_cache: HashMap::new(),
+            nested: 0,
         }
     }
 
@@ -230,7 +233,10 @@ impl Parser {
 
     fn block(&mut self) -> PResult<Expr> {
         let t = self.expect(&Tok::LBrace, "`{`")?;
-        let (stmts, tail) = self.block_body(false)?;
+        self.nested += 1;
+        let body = self.block_body(false);
+        self.nested -= 1;
+        let (stmts, tail) = body?;
         self.expect(&Tok::RBrace, "`}`")?;
         Ok(Expr {
             kind: ExprKind::Block(stmts, tail),
@@ -299,6 +305,12 @@ impl Parser {
         match self.decorators()? {
             None => self.statement_body(),
             Some(reason) => match self.statement_body()? {
+                // import は検査を外すものではない（読み込みは一番外側の import だけを見る）
+                StmtOrTail::Stmt(Stmt::Import { .. }) => Err(Diagnostic::syntax(
+                    "`import` に `@unchecked` は付けられません（読み込んだ先を検査したくないときは `--unchecked`）",
+                    at.line,
+                    at.col,
+                )),
                 StmtOrTail::Stmt(s) => Ok(StmtOrTail::Stmt(Stmt::Unchecked {
                     reason,
                     stmt: Box::new(s),
@@ -427,13 +439,101 @@ impl Parser {
                 }))
             }
             Tok::Import => {
+                if self.nested > 0 {
+                    return Err(Diagnostic::syntax("`import` はファイルの一番外側に書いてください", t.line, t.col));
+                }
                 self.advance();
-                let name = self.ident("モジュール名")?;
+                let module = match self.peek().clone() {
+                    Tok::Str(path) => {
+                        self.advance();
+                        if path.trim().is_empty() {
+                            return Err(Diagnostic::syntax("import するファイルの名前が空です", t.line, t.col));
+                        }
+                        ModRef::File(path.to_string())
+                    }
+                    _ => {
+                        // `conspire.base` のように `.` でつないだ名前
+                        let mut name = macros::strip(&self.ident("モジュール名")?).to_string();
+                        while self.eat(&Tok::Dot) {
+                            name.push('.');
+                            name.push_str(macros::strip(&self.ident("モジュール名")?));
+                        }
+                        ModRef::Std(name)
+                    }
+                };
+                let names = if self.eat(&Tok::LBrace) {
+                    let mut names = Vec::new();
+                    while !self.check(&Tok::RBrace) {
+                        let at = self.cur().clone();
+                        let n = self.ident("import する名前")?;
+                        names.push((n, at.line, at.col));
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RBrace, "`}`")?;
+                    Some(names)
+                } else {
+                    None
+                };
                 self.expect_semi()?;
-                if macros::strip(&name) == "corpse" {
+                if matches!(&module, ModRef::Std(n) if n == "corpse") {
                     self.load_corpse()?;
                 }
-                Ok(StmtOrTail::Stmt(Stmt::Import { name, line: t.line }))
+                Ok(StmtOrTail::Stmt(Stmt::Import {
+                    module,
+                    names,
+                    line: t.line,
+                    col: t.col,
+                }))
+            }
+            Tok::Export => {
+                if self.nested > 0 {
+                    return Err(Diagnostic::syntax("`export` はファイルの一番外側に書いてください", t.line, t.col));
+                }
+                self.advance();
+                // `export class ...` のように、後ろがマクロならまず展開する
+                while self.expand_macro(false)? {}
+                let stmt = match self.statement()? {
+                    StmtOrTail::Stmt(s) => s,
+                    StmtOrTail::Tail(_) => {
+                        return Err(Diagnostic::syntax(
+                            "`export` の後ろには定義（let / function / generic / method / record）を書いてください",
+                            t.line,
+                            t.col,
+                        ));
+                    }
+                };
+                let mut inner = &stmt;
+                while let Stmt::Unchecked { stmt, .. } = inner {
+                    inner = stmt;
+                }
+                match inner {
+                    Stmt::Let { mutable: true, .. } => {
+                        return Err(Diagnostic::syntax(
+                            "`let!` の変数は export できません（公開できるのは `let` / `const` だけ）",
+                            t.line,
+                            t.col,
+                        ));
+                    }
+                    Stmt::Let { .. }
+                    | Stmt::Function { .. }
+                    | Stmt::Generic { .. }
+                    | Stmt::Method { .. }
+                    | Stmt::Record { .. } => {}
+                    _ => {
+                        return Err(Diagnostic::syntax(
+                            "`export` の後ろには定義（let / function / generic / method / record）を書いてください",
+                            t.line,
+                            t.col,
+                        ));
+                    }
+                }
+                Ok(StmtOrTail::Stmt(Stmt::Export {
+                    stmt: Box::new(stmt),
+                    line: t.line,
+                    col: t.col,
+                }))
             }
             _ => {
                 let e = self.expr()?;
@@ -1094,6 +1194,7 @@ fn tok_text(t: &Tok) -> &'static str {
         Tok::Void => "void",
         Tok::With => "with",
         Tok::Import => "import",
+        Tok::Export => "export",
         Tok::LParen => "(",
         Tok::RParen => ")",
         Tok::LBrace => "{",

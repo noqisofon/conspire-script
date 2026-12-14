@@ -129,3 +129,27 @@ fn closures_after_many_integers_are_still_traced() {
         "let! i = 0; while i < 2000 { tail(i); i = i + 1; }",
     );
 }
+
+#[test]
+fn modules_are_freed_with_the_interpreter() {
+    // import したモジュールの環境と、モジュールをまたいでメソッドを足した総称関数も、インタプリタと一緒に消える
+    let dir = std::env::temp_dir().join(format!("conspire-gc-modules-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("a.csp"),
+        "export record A { x: Integer }\nexport method area(a: A) { a.x }\nexport function mk(n) { function inner() { n } inner }",
+    )
+    .unwrap();
+    std::fs::write(dir.join("b.csp"), "import 'a' { area };\nexport record B { y: Integer }\nexport method area(b: B) { b.y }").unwrap();
+    let main = dir.join("main.csp");
+    let mut it = Interp::new(main.to_str().unwrap());
+    it.captured = Some(String::new());
+    run_in(
+        &mut it,
+        "import 'a';\nimport 'b';\nlet f = mk(1);\nconsole.log(area(A { x: 1 }) + area(B { y: 2 }) + f());",
+    );
+    assert_eq!(it.captured.as_deref(), Some("4\n"));
+    drop(it);
+    assert_eq!(live::scopes(), 0, "インタプリタを捨ててもモジュールの環境が残っています");
+    assert_eq!(live::closures(), 0, "インタプリタを捨ててもクロージャが残っています");
+}
