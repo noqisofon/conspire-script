@@ -127,8 +127,12 @@ pub struct Record {
     pub values: Vec<Value>,
 }
 
-/// リストの中身。`Vec<Value>` と同じように使える（生存数を数えるための包み）
-pub struct ListData(Vec<Value>);
+/// リストの中身。`Vec<Value>` と同じように使える。
+///
+/// `first_gc` は `Gc` を含む最初の要素の位置（なければ長さ）。リストは不変なので作るときに一度だけ数える。
+/// dumpster は参照を捨てるたびに中身を辿って `Gc` を探すので、これがないと
+/// 整数だけの長いリストを参照するたびに O(長さ) かかる
+pub struct ListData(Vec<Value>, usize);
 
 impl std::ops::Deref for ListData {
     type Target = Vec<Value>;
@@ -221,7 +225,16 @@ impl Value {
 
     pub fn list(xs: Vec<Value>) -> Value {
         live::inc(&live::OTHERS);
-        Value::List(Gc::new(ListData(xs)))
+        let first_gc = xs.iter().position(Value::holds_gc).unwrap_or(xs.len());
+        Value::List(Gc::new(ListData(xs, first_gc)))
+    }
+
+    /// `Gc` を直接持つ値か（ゴミ集めで辿る必要があるか）
+    pub fn holds_gc(&self) -> bool {
+        matches!(
+            self,
+            Value::List(_) | Value::Record(_) | Value::Closure(_) | Value::Generic(_) | Value::Next(_)
+        )
     }
 
     pub fn record(ty: Rc<TypeInfo>, values: Vec<Value>) -> Value {
@@ -416,7 +429,11 @@ unsafe impl<V: Visitor> TraceWith<V> for Record {
 
 unsafe impl<V: Visitor> TraceWith<V> for ListData {
     fn accept(&self, v: &mut V) -> Result<(), ()> {
-        self.0.accept(v)
+        // `first_gc` より前の要素は `Gc` を含まないので飛ばす
+        for x in &self.0[self.1..] {
+            x.accept(v)?;
+        }
+        Ok(())
     }
 }
 

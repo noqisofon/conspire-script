@@ -26,9 +26,8 @@ fn assert_no_growth(setup: &str, work: &str) {
     assert_eq!(live::scopes(), scopes, "環境が回収されていません");
     assert_eq!(live::closures(), closures, "クロージャが回収されていません");
 
-    // インタプリタごと捨てれば、prelude も含めて全部なくなる
+    // インタプリタごと捨てれば、prelude も含めて全部なくなる（collect を呼ばなくてよい）
     drop(it);
-    live::collect();
     assert_eq!(live::scopes(), 0, "インタプリタを捨てても環境が残っています");
     assert_eq!(live::closures(), 0, "インタプリタを捨ててもクロージャが残っています");
 }
@@ -102,4 +101,31 @@ fn reassigning_closures_while_collecting() {
     );
     assert_eq!(it.captured.take().unwrap(), "20000\n");
     assert!(live::closures() < 20000, "クロージャが {} 個生きています", live::closures());
+}
+
+#[test]
+fn holding_a_long_list_stays_cheap() {
+    // 整数だけの長いリストへの参照を何度も捨てても、毎回全要素を辿らない
+    // （以前は 13 秒ほどかかった。今は 1 秒もかからない）
+    let mut it = Interp::new("test.csp");
+    it.captured = Some(String::new());
+    let start = std::time::Instant::now();
+    run_in(
+        &mut it,
+        "let! xs = [0]; let! i = 0; while i < 17 { xs = xs + xs; i = i + 1; }
+         let! j = 0; while j < 40000 { length(xs); j = j + 1; }
+         console.log(length(xs));",
+    );
+    assert_eq!(it.captured.take().unwrap(), "131072\n");
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 5, "遅すぎます: {:?}", elapsed);
+}
+
+#[test]
+fn closures_after_many_integers_are_still_traced() {
+    // Gc を含む最初の要素より前を飛ばしても、後ろのクロージャはちゃんと辿る
+    assert_no_growth(
+        "function tail(n) { let xs = [1, 2, 3, x => length(xs) + n]; xs }",
+        "let! i = 0; while i < 2000 { tail(i); i = i + 1; }",
+    );
 }

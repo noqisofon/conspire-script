@@ -46,6 +46,23 @@ pub struct Interp {
     pub captured: Option<String>,
 }
 
+/// インタプリタを捨てたら、グローバルと prelude の表を空にしてから回収する。
+/// 表を空にすれば環境 ⇄ 関数の循環が切れるので、ほとんどは参照カウントで即座に解放され、
+/// 残った循環（リストやレコードの中のクロージャなど）も `collect` で片付く。
+/// 呼び出し側が `live::collect()` を呼ぶ必要はない
+impl Drop for Interp {
+    fn drop(&mut self) {
+        for env in [&self.globals, &self.prelude] {
+            // 借用を外してから捨てる（捨てる途中で自動回収が走ってもよいように）
+            let vars = std::mem::take(&mut *env.vars.borrow_mut());
+            let funcs = std::mem::take(&mut *env.funcs.borrow_mut());
+            drop(vars);
+            drop(funcs);
+        }
+        dumpster::unsync::collect();
+    }
+}
+
 fn builtin_type(name: &str, parent: Option<&Rc<TypeInfo>>) -> Rc<TypeInfo> {
     Rc::new(TypeInfo {
         name: name.to_string(),
