@@ -12,12 +12,13 @@ src/
   parser.rs    再帰下降パーサー（全部が式）
   ast.rs       構文木
   interp.rs    評価器（多重ディスパッチ、メソッド結合、末尾呼び出し）
-  builtins.rs  prelude（組み込みの型と総称関数）
+  builtins.rs  conspire.base（組み込みの型と総称関数。どのファイルにも暗黙に import される）
   strings.rs   文字列ライブラリ（考え方は SRFI 152、名前は JS の String）
   value.rs     値と型
   diag.rs      constable の診断と `conspire interrogate`
   check.rs     実行前の静的検査（漸進的な型と `is` による絞り込み）
   macros.rs    マクロの定義・照合・書き出しと衛生
+  module.rs    モジュール（import / export、読み込みは一回、循環の検出、名前の衝突）
 lib/
   corpse.csp   corpse（`class` マクロ）。`import corpse;` で読み込む
 examples/dossier/
@@ -45,6 +46,7 @@ examples/dossier/
 | interrogate | `.WHAT` / `.WHO` / `.WHERE` / `.HOW`（総称関数のメソッド一覧） |
 | マクロ | `macro_rules!` 方式。衛生的。corpse の `class` はマクロで書いてある（下の「マクロ」） |
 | 静的検査 | マクロ展開後・実行前に必ず走る。void かもしれない値の使用などを止める（下の「静的検査」） |
+| モジュール | 1 ファイル = 1 モジュール。`export` した名前だけ公開、`import 'honi';` で修飾なしに使える（下の「モジュール」） |
 
 ## 構想メモとの違い・決めたこと
 
@@ -55,7 +57,7 @@ examples/dossier/
 - **`!=` は使えない**：`!equal?(a, b)` と書く
 - **`const` は `let` の別名**：構想メモの例にあるため
 - **corpse / interrogate の一部は import なしで使える**：`:before` などのメソッド結合と `.WHAT` は
-  import なしで使える。`import corpse;` で増えるのは `class` マクロだけ
+  import なしで使える。`import corpse;` で増えるのは `class` マクロだけ。`import interrogate;` は何も増やさない
 - **`generic f(x) pure;` は読むだけ**：効果推論はまだない
 - `@alibi(...)` などの注釈は読み飛ばす（`@unchecked(...)` だけは静的検査が読む）
 - **`generic f(x);` は見えている総称関数を再利用する**：組み込みの `length` などを隠さない
@@ -104,7 +106,7 @@ M0 では環境とクロージャを `Rc` で持っていたため、関数の�
 - **リストは `Gc` を含む最初の要素の位置を覚える**：dumpster は参照を捨てるたびに中身を辿って
   `Gc` を探すので、整数だけの長いリストだと毎回 O(長さ) かかっていた（13 万要素の参照 4 万回で 13 秒）。
   リストは不変なので作るときに一度だけ数え、それより前は辿らない
-- **インタプリタを捨てると回収まで済む**：`Drop for Interp` がグローバルと prelude の表を空にしてから
+- **インタプリタを捨てると回収まで済む**：`Drop for Interp` がグローバルと conspire.base（と import したモジュール）の表を空にしてから
   `collect` する。ライブラリとして何度も作り直しても、呼び出し側が回収を呼ぶ必要はない
 - **テスト**：`tests/gc.rs`。生きている環境・クロージャの数（`value::live`）を数え、
   同じ処理を繰り返しても増えないこと、インタプリタを捨てれば 0 になることを確かめる
@@ -268,8 +270,8 @@ union と相性が悪く、全部の式に型を付けようとすると誤検�
 
 2026-12-14 に入れた（`src/strings.rs`、テストは `tests/strings.rs`）。利用者の指示は
 「考え方は SRFI、名前は JS の String 風」。
-今は prelude に入っている。モジュールが入ったら、暗黙に import される `conspire.base` の一部にする
-（R7RS の `(scheme base)` 風。明示的に import した名前の方が優先される。2026-12-14 利用者の方針）。
+暗黙に import される `conspire.base` の一部（R7RS の `(scheme base)` 風。明示的に import した名前の方が優先される。
+2026-12-14 利用者の方針。下の「モジュール」）。
 
 **下敷きにした SRFI は 152**（R7RS 向けに整理された添字ベースの文字列ライブラリ）。
 
@@ -353,9 +355,9 @@ let rest = if i is void { s } else { s.slice(i + 1) };   // 通る
 - 生の HTML は書けない（すべて `escapeHtml` を通す）
 - 番号つきの項目、入れ子の項目、斜体、コード、表は入れていない。要るようになったら足す
 
-**モジュールが入ったら**：`import 'dossier';` で読み込み、`escapeHtml` / `percentEncode` / `wikiToHtml` を export する。
-それまでは使う側のソースの前に連結して読み込む（`cat examples/dossier/dossier.csp examples/dossier/demo.csp | conspire /dev/stdin`）。
-`escapeHtml` と `percentEncode` は標準ライブラリに移すかもしれない。
+**使い方**：`import 'dossier';` で読み込む（2026-12-14 にモジュールが入ってから。それまでは連結していた）。
+公開しているのは `escapeHtml` / `percentEncode` / `wikiToHtml` の三つだけで、`inline` などの下請けは見えない。
+お試しは `conspire examples/dossier/demo.csp`。`escapeHtml` と `percentEncode` は標準ライブラリに移すかもしれない。
 
 **書いてみて分かったこと**
 
@@ -369,6 +371,71 @@ let rest = if i is void { s } else { s.slice(i + 1) };   // 通る
   10KB のページは 60ms ほど（release）、1MB では 4 秒ほど。記法の多い長い 1 行はもっと遅く、
   `'[[a]] '.repeat(40000)`（約 240KB）で 9 秒ほど（毎回、残り全体を `indexOf` するため）。Wiki のページなら困らないが、
   大きくなったら文字列の添字を速くするか、文字列を溜める道具（ビルダー）を足す
+
+### モジュール
+
+2026-12-14 に入れた（`src/module.rs`、テストは `tests/modules.rs`）。仕様は利用者が決めた通り。
+
+```js
+// honi.csp
+export function find(xs, x) { ... }
+export record Bone { name: string }
+function helper() { ... }          // export しないので外からは見えない
+
+// main.csp
+import corpse;                     // 標準ライブラリ
+import 'honi';                     // main.csp と同じ場所の honi.csp。公開名は修飾なしで使える
+import 'lib/util' { slugify };     // 名前を絞る
+console.log(find(xs, 1), Bone { name: '大腿骨' }.name);
+```
+
+**利用者が決めたこと（2026-12-14）**
+
+- 1 ファイル = 1 モジュール。公開は `export` を明示する
+- `import corpse;` は標準ライブラリ、`import 'honi';` は import を書いたファイルから見た `honi.csp`、
+  `import 'honi' { find };` で名前を絞る
+- 公開名は修飾なしで使える。別モジュールの同じ名前はエラー（総称関数への型違いのメソッドの追加は可）
+- 同じファイルの読み込み・実行は一回。循環する import はエラー
+- `conspire.base` は暗黙に import され、文字列ライブラリもその中にある（R7RS 風）。明示的に import した名前の方が優先される
+- マクロの export は後回し
+
+**実装で決めたこと**
+
+| 論点 | 決めたこと | 理由 |
+|---|---|---|
+| export できるもの | `let` / `const`、`function`、`generic`、`method`、`record`（`export` を前に付ける。`@unchecked` と組み合わせてよい） | 一番外側の定義だけ。`let!` は export できない（値の写しになるので、後から代入しても見えない。生きた束縛は決めていない） |
+| `export method f` | 総称関数 `f` そのものを公開する | メソッドだけを公開する手段は無いので |
+| `export record R` | 型 `R` とアクセサ（フィールドと同じ名前の総称関数）を公開する。`{ R }` と絞ってもアクセサは付いてくる | `r.name` が書けないと使えないので |
+| `export class ...` | 展開した `record` だけが公開される。メソッドの総称関数は `export generic speak(self);` で別に公開する | マクロの export を後回しにしたため。マクロは `export` の後ろでも展開する |
+| `import` / `export` の場所 | ファイルの一番外側だけ（ブロックの中は構文エラー） | |
+| import の順番 | 実行の前にまとめて読み込む。依存先を読み込み → 検査 → 実行してから、自分を検査 → 実行する | ファイルの途中に書いても先頭と同じ。静的検査が import した名前の型を使えるように |
+| パス | `'honi'` → `honi.csp`（拡張子は付けない）。`'lib/a'`、`'../x'`、絶対パスも書ける | 同じファイルかどうかは正規化したパスで見る（WASI など正規化できない所では字面で整理） |
+| 名前の探し方 | 自分 → 明示的に import した名前 → conspire.base の順に環境を並べる | 「明示的な import が優先」がそのまま環境の親子になる |
+| 同じ名前（import 同士） | 同じもの（同じモジュールを二度 import など）はよい。違うものはエラー（C0018）。`{ ... }` で絞れば避けられる | |
+| 同じ名前の総称関数（import 同士） | **メソッドの型が重ならなければ一つにまとめる**。同じ型・同じ修飾子のメソッドが両方にあればエラー | 「型違いのメソッド追加は可」。`circle.csp` と `square.csp` がそれぞれ `area` を公開しても両方使える。まとめると、どちらのモジュールから見ても両方のメソッドが見える（総称関数は一つの陰謀を共有する） |
+| 同じ名前（自分の定義と import） | 一番外側の `let` / `record` / `function` が import した名前と同じならエラー。`method` / `generic` は import した総称関数にメソッドを足す | ブロックの中のシャドーイングはよい。変数と関数は名前空間が別なので、変数 `find` と import した関数 `find` はぶつからない |
+| 別のモジュールのメソッドの置き換え | 別のモジュールが定義した同じ型のメソッドを `method` で定義し直すとエラー | 黙って横取りしない。同じモジュール（REPL）の定義し直しと、conspire.base の組み込みのメソッドの置き換えは今まで通りできる |
+| conspire.base | 今まで「prelude」と呼んでいたもの。`import conspire.base { length };` と明示的にも書ける | 暗黙の方より明示した方が優先、の仕組みに乗る |
+| 標準ライブラリ | `corpse`（`class` マクロ）、`interrogate`（何も増えない）、`conspire.base` | 知らない名前はエラー（`'...'` で書けばファイル） |
+| マクロ | ファイルごと。import した先のマクロは見えない | マクロの export は後回し |
+| エラーの場所 | import した先で起きたエラー（構文・検査・実行時）は、そのファイルと行を出す（`Diagnostic::file`） | 関数の本体の中で起きた実行時エラーは、関数を定義したファイルを指す |
+| `.WHO` / `.WHERE` / `.HOW` | 定義したモジュールのパスを返す。組み込みは `conspire.base` | 前は実行中のファイルを返していた |
+| REPL | `import 'honi';` は今の場所から見たパス。前の入力で定義した名前とぶつかる import はエラー | 自分の定義の方が優先されて import が黙って隠れるのを防ぐ |
+
+**静的検査はモジュールをまたぐ**：依存先は実行し終えているので、import した名前は実行時の値から型を引く。
+
+- import した `function` は引数の数と注釈（C0017 / C0015）を見る
+- import した総称関数はメソッドの型、組み込みなら戻り値の型も見る（今まで REPL で前の入力を見ていたのと同じ仕組み）
+- import したレコードのアクセサは、フィールドの型を返す（`TypeInfo::field_types` に定義したときの型を覚えておく）。
+  自分自身を指すフィールド（`next: Node | void`）は、`Rc` の循環を作らないよう分からない扱い
+- 依存先のファイルも、読み込むときに検査する（`--unchecked` なら全部飛ばす）
+
+**分かっている制限**
+
+- `export { a, b };` のようなまとめての export、import した名前の再 export、`import 'x' as y` のような別名・修飾付きの名前は無い
+- 総称関数をまとめた後で、まとめる前の総称関数を値として持っていても動く（まとめた先に転送する）が、`.HOW` はまとめた先のメソッドを全部出す
+- 関数の中に書いた `method` / `record` は、その時に実行中のモジュールのものとして記録される
+- 評価器の再帰は深いと溢れる（既知の制限）。`Diagnostic` を大きくすると `Result` が大きくなって溢れやすくなるので、`file` は `Box` にしてある
 
 ## 既知の制限（M0）
 
@@ -385,4 +452,4 @@ let rest = if i is void { s } else { s.slice(i + 1) };   // 通る
 1. 静的検査の続き（上の「まだ見ないもの」）
 2. ~~文字列処理の標準ライブラリ~~（2026-12-14、上の「文字列ライブラリ」）。dossier M0 の HTML のエスケープと最小記法も 2026-12-14 に（上の「dossier の部品」）
 3. Wasm へのコンパイル（WasmGC + 末尾呼び出し）
-4. マクロの続き：`?`（0 か 1 回）、定義側の名前を指す完全な衛生、マクロのモジュール（import / export）
+4. マクロの続き：`?`（0 か 1 回）、定義側の名前を指す完全な衛生、マクロの export（モジュールそのものは 2026-12-14 に入った）

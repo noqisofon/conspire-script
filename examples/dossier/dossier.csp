@@ -6,9 +6,9 @@
 //   wikiToHtml(src)              // リンクは /wiki/ページ名
 //   wikiToHtml(src, '/p/')       // リンクの前置きを変える
 //
-// モジュールがまだ無いので、使う側のソースの前に連結して読み込む（tests/dossier.rs、demo.csp）。
-// モジュールが入ったら `import 'dossier';` で読み込み、escapeHtml / percentEncode / wikiToHtml を
-// export する。escapeHtml と percentEncode は標準ライブラリに移すかもしれない。
+// 使う側は `import 'dossier';`（同じディレクトリなら）で読み込む。公開しているのは
+// escapeHtml / percentEncode / wikiToHtml の三つだけ。escapeHtml と percentEncode は
+// 標準ライブラリに移すかもしれない。
 //
 // ---- HTML
 //
@@ -38,7 +38,7 @@
 
 // ---------------------------------------------------------------- HTML
 
-function escapeHtml(s: string) {
+export function escapeHtml(s: string) {
   s.map(c =>
     if eq?(c, '&') { '&amp;' }
     else if eq?(c, '<') { '&lt;' }
@@ -74,7 +74,7 @@ function percentByte(b: Integer) {
   '%' + hexDigits[quotient(b, 16)] + hexDigits[modulo(b, 16)]
 }
 
-function percentEncode(s: string) {
+export function percentEncode(s: string) {
   s.codePoints
     .map(cp => if unreserved?(cp) { String.fromCodePoint(cp) }
                else { utf8Bytes(cp).map(percentByte).join('') })
@@ -189,7 +189,7 @@ function listHtml(items, base: string) {
   '<ul>\n' + items.map(t => '<li>' + inlineHtml(t, base) + '</li>').join('\n') + '\n</ul>'
 }
 
-generic wikiToHtml(src);
+export generic wikiToHtml(src);
 
 method wikiToHtml(src: string, base: string) {
   let! blocks = [];

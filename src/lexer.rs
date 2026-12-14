@@ -31,6 +31,7 @@ pub enum Tok {
     Void,
     With,
     Import,
+    Export,
     // punctuation
     LParen,
     RParen,
@@ -328,6 +329,7 @@ impl<'a> Lexer<'a> {
             "void" => Tok::Void,
             "with" => Tok::With,
             "import" => Tok::Import,
+            "export" => Tok::Export,
             // 知らない子たち
             "var" => return Err(Diagnostic::new(Code::Var, line, col, len)),
             "typeof" | "instanceof" => return Err(Diagnostic::new(Code::TypeofInstanceof, line, col, len).arg(&s)),

@@ -93,6 +93,9 @@ pub struct TypeInfo {
     pub parent: Option<Rc<TypeInfo>>,
     /// レコードならフィールド名
     pub fields: Option<Vec<String>>,
+    /// レコードならフィールドの型（静的検査が使う。候補の union、空なら分からない）。
+    /// 自分自身や後から定義される型は指さない（`Rc` の循環を作らない）ので、そういう所は分からない扱い
+    pub field_types: Vec<Vec<Spec>>,
     pub module: String,
     pub line: u32,
 }
@@ -149,6 +152,8 @@ pub struct Closure {
     pub line: u32,
     /// `function` の引数の型注釈（実行時に確かめる）。空なら確かめない
     pub checks: Vec<Spec>,
+    /// 定義したモジュール（エラーの場所と `.WHO` に使う）
+    pub module: Rc<str>,
 }
 
 pub type NativeFn = fn(&mut crate::interp::Interp, &[Value], u32) -> Result<Value, crate::diag::Diagnostic>;
@@ -183,6 +188,8 @@ pub struct Method {
     pub line: u32,
     /// 戻り値の型（組み込み用。候補の union）。静的検査が使う。`None` は分からない
     pub ret: Option<Vec<Spec>>,
+    /// 定義したモジュール。別のモジュールが同じ条件のメソッドを足したらエラーにする
+    pub module: Rc<str>,
 }
 
 pub struct Generic {
@@ -190,6 +197,34 @@ pub struct Generic {
     pub methods: RefCell<Vec<Method>>,
     pub pure: bool,
     pub line: u32,
+    /// 定義したモジュール
+    pub module: Rc<str>,
+    /// 別のモジュールの同じ名前の総称関数とまとめたら、まとめた先（メソッドはそちらに移してある）
+    pub merged: RefCell<Option<Gc<Generic>>>,
+}
+
+impl Generic {
+    pub fn new(name: &str, pure: bool, line: u32, module: Rc<str>) -> Gc<Generic> {
+        Gc::new(Generic {
+            name: name.to_string(),
+            methods: Default::default(),
+            pure,
+            line,
+            module,
+            merged: RefCell::new(None),
+        })
+    }
+    /// まとめた先をたどった、実際にメソッドを持っている総称関数
+    pub fn resolve(this: &Gc<Generic>) -> Gc<Generic> {
+        let mut g = this.clone();
+        loop {
+            let next = g.merged.borrow().clone();
+            match next {
+                Some(n) => g = n,
+                None => return g,
+            }
+        }
+    }
 }
 
 /// `callNextMethod` の続き
@@ -314,7 +349,7 @@ impl Value {
             }
             Value::Type(t) => out.push_str(&t.name),
             Value::Closure(c) => write!(out, "<function {}>", c.name).unwrap(),
-            Value::Generic(g) => write!(out, "<generic {} ({} methods)>", g.name, g.methods.borrow().len()).unwrap(),
+            Value::Generic(g) => write!(out, "<generic {} ({} methods)>", g.name, Generic::resolve(g).methods.borrow().len()).unwrap(),
             Value::Native(n, _) => write!(out, "<builtin {}>", n).unwrap(),
             Value::Next(_) => out.push_str("<callNextMethod>"),
             Value::Console => out.push_str("<console>"),
@@ -456,6 +491,7 @@ unsafe impl<V: Visitor> TraceWith<V> for Method {
 
 unsafe impl<V: Visitor> TraceWith<V> for Generic {
     fn accept(&self, v: &mut V) -> Result<(), ()> {
+        self.merged.accept(v)?;
         self.methods.accept(v)
     }
 }

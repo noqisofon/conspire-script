@@ -25,6 +25,7 @@ pub enum Code {
     TypeMismatch,
     NoMethod,
     Arity,
+    Module,
 }
 
 impl Code {
@@ -48,6 +49,7 @@ impl Code {
             Code::TypeMismatch => "C0015",
             Code::NoMethod => "C0016",
             Code::Arity => "C0017",
+            Code::Module => "C0018",
             Code::Runtime => "C1000",
         }
     }
@@ -71,6 +73,7 @@ impl Code {
             Code::TypeMismatch,
             Code::NoMethod,
             Code::Arity,
+            Code::Module,
         ]
     }
 
@@ -98,7 +101,7 @@ impl Code {
             Code::TypeMismatch => "`{}` should be {}, but it is {}.",
             Code::NoMethod => "no method accepts `{}`.",
             Code::Arity => "`{}` takes {} argument(s), but {} were given.",
-            Code::Syntax | Code::Runtime => "{}",
+            Code::Syntax | Code::Runtime | Code::Module => "{}",
         }
     }
 
@@ -150,6 +153,9 @@ impl Code {
                 "`{}` を受け取るメソッドがありません。\n`x.f(a)` は `f(x, a)` の書き換えで、どのメソッドに飛ぶかは引数の型で決まります。\n足りなければ `method` を足してください。\n型は `conspire interrogate` や `f.HOW` で確かめられます。"
             }
             Code::Arity => "`{}` は引数を {} 個取りますが、{} 個渡されています。",
+            Code::Module => {
+                "{}\n1 ファイルが 1 モジュールです。公開する名前には `export` を付け、使う側は `import 'honi';` で読み込みます。\n別々のモジュールから同じ名前が来るとエラーになります。`import 'honi' { find };` のように名前を絞ってください。\n総称関数は、メソッドの型が重ならなければ一つにまとめます。\n同じファイルは一度だけ読み込まれ、循環する import はエラーです。"
+            }
             Code::Syntax | Code::Runtime => "{}",
         }
     }
@@ -174,8 +180,11 @@ pub struct Diagnostic {
     pub code: Code,
     pub line: u32,
     pub col: u32,
-    pub len: usize,
+    pub len: u32,
     pub args: Vec<String>,
+    /// 起きたファイル（import したモジュールの中なら、そのファイル）。None なら実行したファイル
+    /// （`Box` にしているのは `Result` を小さく保つため。評価器の再帰の深さに効く）
+    pub file: Option<Box<String>>,
 }
 
 impl Diagnostic {
@@ -184,9 +193,14 @@ impl Diagnostic {
             code,
             line,
             col,
-            len,
+            len: len.min(u32::MAX as usize) as u32,
             args: vec![],
+            file: None,
         }
+    }
+    /// モジュール（import / export）の決まりに反した
+    pub fn module(msg: impl Into<String>, line: u32, col: u32) -> Self {
+        Diagnostic::new(Code::Module, line, col, 1).arg(&msg.into())
     }
     pub fn syntax(msg: &str, line: u32, col: u32) -> Self {
         Diagnostic::new(Code::Syntax, line, col, 1).arg(msg)
@@ -198,7 +212,15 @@ impl Diagnostic {
             col: 0,
             len: 0,
             args: vec![crate::macros::strip_marks_in(&msg.into())],
+            file: None,
         }
+    }
+    /// 起きたファイルを付ける（もう付いていればそのまま）
+    pub fn in_file(mut self, file: &str) -> Self {
+        if self.file.is_none() {
+            self.file = Some(Box::new(file.to_string()));
+        }
+        self
     }
     pub fn arg(mut self, a: &str) -> Self {
         self.args.push(crate::macros::strip_marks_in(a));
@@ -269,11 +291,11 @@ impl Diagnostic {
                         "{}{}{}\n",
                         " ".repeat(gutter.len()),
                         pad,
-                        "^".repeat(self.len.max(1))
+                        "^".repeat(self.len.max(1) as usize)
                     ));
                 }
                 if let Some(h) = self.code.hint() {
-                    let src_after = text.chars().skip(self.col as usize - 1 + self.len).collect::<String>();
+                    let src_after = text.chars().skip(self.col as usize - 1 + self.len as usize).collect::<String>();
                     let h = self.fill(h).replace("{src}", src_after.trim());
                     out.push_str(&format!("  ヒント: {}\n", h));
                 }
@@ -297,6 +319,7 @@ pub fn explain(number: &str) -> Option<String> {
         col: 0,
         len: 0,
         args: vec!["…".into()],
+        file: None,
     };
     Some(format!(
         "{}: {}\n\n{}",

@@ -1,7 +1,8 @@
-// dossier の最小記法のお試し。モジュールが入るまでは連結して動かす：
+// dossier の最小記法のお試し：
 //
-//   cat examples/dossier/dossier.csp examples/dossier/demo.csp \
-//     | conspire /dev/stdin
+//   conspire examples/dossier/demo.csp
+
+import 'dossier';
 
 let page = '# ぴよの調書
 

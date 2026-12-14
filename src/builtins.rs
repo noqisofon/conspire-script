@@ -31,12 +31,7 @@ pub(crate) fn add_typed(
         _ => None,
     };
     let g = g.unwrap_or_else(|| {
-        let g = Gc::new(Generic {
-            name: name.to_string(),
-            methods: Default::default(),
-            pure: false,
-            line: 0,
-        });
+        let g = Generic::new(name, false, 0, crate::module::BASE.into());
         it.prelude.define_func(name, Value::Generic(g.clone()));
         g
     });
@@ -47,6 +42,7 @@ pub(crate) fn add_typed(
         imp: Imp::Native(f),
         line: 0,
         ret,
+        module: crate::module::BASE.into(),
     });
 }
 
@@ -232,35 +228,37 @@ pub fn install(it: &mut Interp) {
         Ok(a[0].clone())
     });
 
-    // ---- interrogate（M0 では import なしで使える）
+    // ---- interrogate（今は import なしで使える）
     add(it, "WHAT", vec![any.clone()], false, |it, a, _| {
         Ok(Value::Type(it.type_of(&a[0])))
     });
     add(it, "WHO", vec![any.clone()], false, |it, a, _| {
         Ok(match &a[0] {
             Value::Type(t) => Value::str(&t.module),
-            Value::Closure(_) | Value::Generic(_) => Value::str(&it.module.clone()),
+            Value::Closure(c) => Value::str(&c.module),
+            Value::Generic(g) => Value::str(&g.module),
             _ => Value::str(&it.type_of(&a[0]).module),
         })
     });
-    add(it, "WHERE", vec![any.clone()], false, |it, a, _| {
-        let line = match &a[0] {
-            Value::Type(t) => t.line,
-            Value::Closure(c) => c.line,
-            Value::Generic(g) => g.line,
-            _ => 0,
+    add(it, "WHERE", vec![any.clone()], false, |_, a, _| {
+        let (module, line) = match &a[0] {
+            Value::Type(t) => (t.module.clone(), t.line),
+            Value::Closure(c) => (c.module.to_string(), c.line),
+            Value::Generic(g) => (g.module.to_string(), g.line),
+            _ => (String::new(), 0),
         };
         Ok(if line == 0 {
-            Value::str("prelude")
+            Value::str(crate::module::BASE)
         } else {
-            Value::str(&format!("{}:{}", it.module, line))
+            Value::str(&format!("{}:{}", module, line))
         })
     });
-    add(it, "HOW", vec![t(&it.types.generic)], false, |it, a, _| {
+    add(it, "HOW", vec![t(&it.types.generic)], false, |_, a, _| {
         let g = match &a[0] {
             Value::Generic(g) => g.clone(),
             _ => unreachable!(),
         };
+        let g = Generic::resolve(&g);
         let ms = g.methods.borrow();
         let mut out = Vec::new();
         for m in ms.iter() {
@@ -275,9 +273,9 @@ pub fn install(it: &mut Interp) {
                 specs.push("...".into());
             }
             let place = if m.line == 0 {
-                "prelude".to_string()
+                crate::module::BASE.to_string()
             } else {
-                format!("{}:{}", it.module, m.line)
+                format!("{}:{}", m.module, m.line)
             };
             out.push(Value::str(&format!(
                 "{}{}({})  @ {}",

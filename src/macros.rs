@@ -698,7 +698,12 @@ fn walk_stmt(s: &mut Stmt, f: &mut impl FnMut(&mut String, Role)) {
                 walk_type(&mut p.ty, f);
             }
         }
-        Stmt::Import { name, .. } => f(name, Role::Item),
+        Stmt::Import { names, .. } => {
+            for (n, _, _) in names.iter_mut().flatten() {
+                f(n, Role::Item);
+            }
+        }
+        Stmt::Export { stmt, .. } => walk_stmt(stmt, f),
         Stmt::Expr(e) => walk_expr(e, f),
         Stmt::Unchecked { stmt, .. } => walk_stmt(stmt, f),
     }
