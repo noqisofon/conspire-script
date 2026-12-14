@@ -482,31 +482,48 @@ impl Interp {
 
     // ------------------------------------------------------------- statements
 
-    fn lookup_generic_for_def(&self, name: &str, env: &Env, line: u32) -> R<Rc<Generic>> {
-        match env.lookup_callable(name) {
-            Some(Value::Generic(g)) => Ok(g),
-            Some(Value::Closure(_)) => Err(Diagnostic::runtime(
-                format!(
-                    "`{}` は function なので、method を後から足せません。generic で宣言してください",
-                    name
-                ),
-                line,
-            )),
-            Some(other) if !matches!(other, Value::Native(..)) => Err(Diagnostic::runtime(
-                format!("`{}` は総称関数ではありません（{}）", name, self.type_of(&other).name),
-                line,
-            )),
-            _ => {
-                let g = Rc::new(Generic {
-                    name: name.to_string(),
-                    methods: Default::default(),
-                    pure: false,
-                    line,
-                });
-                env.define(name, Value::Generic(g.clone()), false);
-                Ok(g)
+    /// method / generic / record のアクセサを定義するとき、足す先の総称関数を探す。
+    /// 一番近い、その名前を持つスコープを見る。総称関数なら再利用し、
+    /// 変数や function ならエラーにする（黙って上書きしない）。
+    /// ただし変数に隠された総称関数（`let name = p.name;` のあとのアクセサ）には足せる。
+    fn lookup_generic_for_def(&self, name: &str, env: &Env, line: u32, pure: bool) -> R<Rc<Generic>> {
+        let mut cur = Some(env.clone());
+        while let Some(scope) = cur {
+            let found = scope.vars.borrow().get(name).map(|b| b.value.clone());
+            let hidden = scope.shadowed.borrow().get(name).cloned();
+            match (found, hidden) {
+                (Some(Value::Generic(g)), _) | (_, Some(Value::Generic(g))) => return Ok(g),
+                (Some(Value::Closure(_)), _) | (_, Some(Value::Closure(_))) => {
+                    return Err(Diagnostic::runtime(
+                        format!(
+                            "`{}` は function なので、総称関数にはできません。最初から generic で宣言してください",
+                            name
+                        ),
+                        line,
+                    ));
+                }
+                (Some(other), _) => {
+                    return Err(Diagnostic::runtime(
+                        format!(
+                            "`{}` はすでに変数（{}）として定義されているので、総称関数にはできません",
+                            name,
+                            self.type_of(&other).name
+                        ),
+                        line,
+                    ));
+                }
+                (None, _) => {}
             }
+            cur = scope.parent.clone();
         }
+        let g = Rc::new(Generic {
+            name: name.to_string(),
+            methods: Default::default(),
+            pure,
+            line,
+        });
+        env.define(name, Value::Generic(g.clone()), false);
+        Ok(g)
     }
 
     fn make_closure(
@@ -612,15 +629,7 @@ impl Interp {
                 line,
             } => {
                 // method と同じく、見えている総称関数（組み込みを含む）があればそれを使う
-                if !matches!(env.lookup_callable(name), Some(Value::Generic(_))) {
-                    let g = Rc::new(Generic {
-                        name: name.clone(),
-                        methods: Default::default(),
-                        pure: *pure,
-                        line: *line,
-                    });
-                    env.define(name, Value::Generic(g), false);
-                }
+                self.lookup_generic_for_def(name, env, *line, *pure)?;
             }
             Stmt::Method {
                 name,
@@ -630,7 +639,7 @@ impl Interp {
                 line,
                 ..
             } => {
-                let g = self.lookup_generic_for_def(name, env, *line)?;
+                let g = self.lookup_generic_for_def(name, env, *line, false)?;
                 let specs = params
                     .iter()
                     .map(|p| self.spec_of(&p.ty, env, *line))
@@ -688,7 +697,7 @@ impl Interp {
                 env.define(name, Value::Type(ty.clone()), false);
                 // フィールドと同じ名前の総称関数（アクセサ）を作る
                 for (i, f) in all_fields.iter().enumerate().skip(inherited) {
-                    let g = self.lookup_generic_for_def(f, env, *line)?;
+                    let g = self.lookup_generic_for_def(f, env, *line, false)?;
                     g.methods.borrow_mut().push(Method {
                         specs: vec![Spec::Instance(ty.clone())],
                         variadic: false,

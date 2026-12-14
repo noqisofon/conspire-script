@@ -400,3 +400,27 @@ fn huge_rationals_convert_to_float() {
         "1.0\n"
     );
 }
+
+#[test]
+fn defining_a_method_does_not_overwrite_a_variable() {
+    assert!(runtime_error("let x = 5; method x(a: _) { a }").contains("変数"));
+    assert!(runtime_error("let size = 3; generic size(a);").contains("変数"));
+}
+
+#[test]
+fn generic_declaration_does_not_replace_a_function() {
+    assert!(runtime_error("function f(a) { 'kept' } generic f(a);").contains("function"));
+}
+
+#[test]
+fn methods_can_be_added_to_an_accessor_hidden_by_a_variable() {
+    let src = "
+        record P { name: string }
+        record Q { label: string }
+        let p = P { name: 'a' };
+        let name = p.name;
+        method name(q: Q) { q.label }
+        console.log(name, p.name, Q { label: 'b' }.name);
+    ";
+    assert_eq!(run(src), "a a b\n");
+}
