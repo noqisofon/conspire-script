@@ -249,4 +249,6 @@ fn around_methods_make_return_types_unknown() {
 fn huge_lengths_are_errors_not_aborts() {
     assert!(runtime_error("'x'.padStart(1000000000000);").contains("大きすぎます"));
     assert!(runtime_error("'x'.padEnd(1000000000000, 'ab');").contains("大きすぎます"));
+    // 文字数は上限内でも、多バイトの文字で埋めるとバイト数が上限を超える
+    assert!(runtime_error("'x'.padStart(400000000, '🍣');").contains("大きすぎます"));
 }

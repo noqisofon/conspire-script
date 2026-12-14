@@ -109,7 +109,9 @@ fn pad(a: &[Value], line: u32, at_start: bool) -> R<Value> {
     if target <= len || fill.is_empty() {
         return Ok(a[0].clone());
     }
-    if target > 1 << 30 {
+    // 結果のバイト数で比べる（`repeat` と同じ上限）。埋める文字は多バイトかもしれないので最大の幅で見積もる
+    let width = fill.chars().map(char::len_utf8).max().unwrap_or(1);
+    if (target - len).saturating_mul(width).saturating_add(st.len()) > 1 << 30 {
         return err("padStart / padEnd の結果が大きすぎます", line);
     }
     let p: String = fill.chars().cycle().take(target - len).collect();
