@@ -74,6 +74,9 @@ pub struct Interp {
     pub macros: Rc<crate::macros::MacroTable>,
     /// 実行前に静的検査をするか（`--unchecked` で false）
     pub static_check: bool,
+    /// `return` で抜ける途中の値。`return` は `Code::ReturnOutside` のエラーとして一番内側の呼び出しまで巻き戻り、
+    /// そこでこの値に置き換わる（関数の外まで抜けたら、そのまま「関数の外では使えません」になる）
+    returning: Option<Flow>,
 }
 
 /// インタプリタを捨てたら、グローバルと prelude の表を空にしてから回収する。
@@ -82,6 +85,7 @@ pub struct Interp {
 /// 呼び出し側が `live::collect()` を呼ぶ必要はない
 impl Drop for Interp {
     fn drop(&mut self) {
+        self.returning = None;
         let mut envs = vec![self.globals.clone(), self.imports.clone(), self.prelude.clone()];
         for m in std::mem::take(&mut self.modules).into_values() {
             envs.push(m.env);
@@ -158,6 +162,7 @@ impl Interp {
             captured: None,
             macros: crate::macros::MacroTable::new(),
             static_check: true,
+            returning: None,
         };
         crate::builtins::install(&mut it);
         it
@@ -168,7 +173,10 @@ impl Interp {
     pub fn run(&mut self, stmts: &[Stmt]) -> R<()> {
         let env = self.globals.clone();
         for s in stmts {
-            self.exec(s, &env)?;
+            if let Err(d) = self.exec(s, &env) {
+                self.returning = None;
+                return Err(d);
+            }
         }
         Ok(())
     }
@@ -176,13 +184,19 @@ impl Interp {
     /// REPL 用：文を実行して最後の式の値を返す
     pub fn run_repl(&mut self, stmts: &[Stmt], tail: Option<&Expr>) -> R<Value> {
         let env = self.globals.clone();
-        for s in stmts {
-            self.exec(s, &env)?;
+        let r = (|| {
+            for s in stmts {
+                self.exec(s, &env)?;
+            }
+            match tail {
+                Some(e) => self.eval(e, &env),
+                None => Ok(Value::Void),
+            }
+        })();
+        if r.is_err() {
+            self.returning = None;
         }
-        match tail {
-            Some(e) => self.eval(e, &env),
-            None => Ok(Value::Void),
-        }
+        r
     }
 
     pub fn print(&mut self, s: &str) {
@@ -425,10 +439,22 @@ impl Interp {
 
     fn call_closure(&mut self, c: Gc<Closure>, args: Vec<Value>, next: Option<Gc<NextMethod>>, line: u32) -> R<Value> {
         let env = self.bind_params(&c, args, line, next)?;
-        match self.eval_t(&c.body, &env).map_err(|d| d.in_file(&c.module))? {
+        let r = self.eval_t(&c.body, &env);
+        match self.caught_return(r).map_err(|d| d.in_file(&c.module))? {
             Flow::Value(v) => Ok(v),
             // 本体の末尾で書いた呼び出しなので、そのエラーはこの関数のファイルのもの
             Flow::Tail(f, a, l) => self.apply(f, a, l).map_err(|d| d.in_file(&c.module)),
+        }
+    }
+
+    /// 関数の本体を評価した結果のうち、`return` で抜けてきたものを普通の値（か末尾呼び出し）に戻す
+    fn caught_return(&mut self, r: R<Flow>) -> R<Flow> {
+        match r {
+            Err(d) if d.code == Code::ReturnOutside => match self.returning.take() {
+                Some(f) => Ok(f),
+                None => Err(d),
+            },
+            other => other,
         }
     }
 
@@ -561,7 +587,8 @@ impl Interp {
                 Value::Closure(c) => {
                     let env = at_caller!(self.bind_params(&c, args, line, next.take()))?;
                     // 本体の中のエラーは、関数を定義したファイルのもの
-                    match self.eval_t(&c.body, &env).map_err(|d| d.in_file(&c.module))? {
+                    let r = self.eval_t(&c.body, &env);
+                    match self.caught_return(r).map_err(|d| d.in_file(&c.module))? {
                         Flow::Value(v) => return Ok(v),
                         Flow::Tail(nf, na, nl) => {
                             tail_from = Some(c.module.clone());
@@ -735,10 +762,26 @@ impl Interp {
                         *line,
                     ));
                 }
-                env.define(name, v, *mutable);
+                match ty {
+                    Some(t) if *mutable => env.define_typed(name, v, Rc::new(t.clone())),
+                    _ => env.define(name, v, *mutable),
+                }
             }
             Stmt::Assign { name, value, line, col } => {
                 let v = self.eval(value, env)?;
+                if let Some(ty) = env.var_type(name)
+                    && !self.value_matches(&v, &ty, env, *line)?
+                {
+                    return Err(Diagnostic::runtime(
+                        format!(
+                            "`{}` は {} のはずですが、{} を代入しようとしました",
+                            name,
+                            type_expr_name(&ty),
+                            self.type_of(&v).name
+                        ),
+                        *line,
+                    ));
+                }
                 match env.assign(name, v) {
                     AssignResult::Ok => {}
                     AssignResult::Immutable => {
@@ -1107,6 +1150,19 @@ impl Interp {
         }
     }
 
+    /// `return`。値を預けて、一番内側の呼び出しまで `Code::ReturnOutside` で巻き戻す。
+    /// （`eval_t` から切り出してある。`eval_t` のスタックの大きさは非末尾再帰の深さに効く）
+    #[inline(never)]
+    fn eval_return(&mut self, value: Option<&Expr>, e: &Expr, env: &Env) -> R<Flow> {
+        // `return f(x)` も末尾呼び出しのまま運ぶ
+        let flow = match value {
+            Some(v) => self.eval_t(v, env)?,
+            None => Flow::Value(Value::Void),
+        };
+        self.returning = Some(flow);
+        Err(Diagnostic::new(Code::ReturnOutside, e.line, e.col, "return".len()))
+    }
+
     pub fn eval_t(&mut self, e: &Expr, env: &Env) -> R<Flow> {
         let v = match &e.kind {
             ExprKind::Void => Value::Void,
@@ -1280,6 +1336,7 @@ impl Interp {
                 }
                 Value::Void
             }
+            ExprKind::Return(value) => return self.eval_return(value.as_deref(), e, env),
         };
         Ok(Flow::Value(v))
     }

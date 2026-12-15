@@ -1197,6 +1197,19 @@ impl Parser {
                     els,
                 })
             }
+            Tok::Return => {
+                // `return;` / `return 式;`。一番内側の function / method / ラムダから抜ける
+                self.advance();
+                let value = if matches!(
+                    self.peek(),
+                    Tok::Semi | Tok::RBrace | Tok::RParen | Tok::RBracket | Tok::Comma | Tok::Eof
+                ) {
+                    None
+                } else {
+                    Some(Box::new(self.expr()?))
+                };
+                mk(ExprKind::Return(value))
+            }
             Tok::While => {
                 self.advance();
                 let cond = self.expr_with(false)?;
@@ -1259,6 +1272,7 @@ fn tok_text(t: &Tok) -> &'static str {
         Tok::With => "with",
         Tok::Import => "import",
         Tok::Export => "export",
+        Tok::Return => "return",
         Tok::LParen => "(",
         Tok::RParen => ")",
         Tok::LBrace => "{",

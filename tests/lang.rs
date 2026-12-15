@@ -622,3 +622,36 @@ fn duplicate_fields_in_record_lit_and_with_are_rejected() {
 fn let_not_equals_is_not_let_bang() {
     fails_with("let!=1;", Code::NotEquals);
 }
+
+// ---------------------------------------------------------------- return（2026-12-14）
+
+#[test]
+fn return_leaves_the_innermost_function() {
+    // for の中からでも関数ごと抜ける
+    assert_eq!(
+        run("function f(xs) { for x in xs { if x > 2 { return x; } } 0 - 1 } console.log(f([1, 2, 3, 4]), f([1]));"),
+        "3 -1\n"
+    );
+    // ラムダの return はラムダから抜ける（map は続く）
+    assert_eq!(
+        run("console.log([1, 2, 3].map(x => { if x > 1 { return 0; } x }));"),
+        "[1, 0, 0]\n"
+    );
+    // メソッド、:around、:before
+    assert_eq!(
+        run("generic g(x);
+            method g(x: Integer) { return x + 1; }
+            method g :around (x: Integer) { let r = callNextMethod(); return r * 10; }
+            method g :before (x: Integer) { if x > 0 { return 5; } console.log('b'); }
+            console.log(g(1), g(0));"),
+        "b\n20 10\n"
+    );
+}
+
+#[test]
+fn return_keeps_tail_calls() {
+    assert_eq!(
+        run("function f(n) { if zero?(n) { return 'done'; } return f(n - 1); } console.log(f(1000000));"),
+        "done\n"
+    );
+}
