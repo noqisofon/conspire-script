@@ -28,6 +28,10 @@ enum Atom {
     TypeOf(Rc<TypeInfo>),
     /// 分からない値。`Any` と違って union に入れられるので、「分からないか void」（`_ | void`）を表せる
     Unknown,
+    /// リスト（要素の型つき）。要素が分からなければ `Any`、空リストなら空の union。
+    /// リストは書き換えられないので、`List[Piyo]` は `List[Bird]` として通る（共変）。
+    /// 実行時は要素の型を見ないので、`is List[Integer]` の要素の型は捨てる
+    List(Box<Ty>),
 }
 
 /// 静的な型。`Any` は「分からない」（漸進的な型の dynamic）。
@@ -56,7 +60,16 @@ impl Ty {
 fn same_atom(a: &Atom, b: &Atom) -> bool {
     match (a, b) {
         (Atom::Void, Atom::Void) | (Atom::Unknown, Atom::Unknown) => true,
+        (Atom::List(x), Atom::List(y)) => same_ty(x, y),
         (Atom::Inst(x), Atom::Inst(y)) | (Atom::TypeOf(x), Atom::TypeOf(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+fn same_ty(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (Ty::Any, Ty::Any) => true,
+        (Ty::Union(xs), Ty::Union(ys)) => xs.len() == ys.len() && xs.iter().all(|x| ys.iter().any(|y| same_atom(x, y))),
         _ => false,
     }
 }
@@ -74,6 +87,14 @@ fn join(a: Ty, b: Ty) -> Ty {
         (Ty::Any, Ty::Any) => Ty::Any,
         (Ty::Union(mut xs), Ty::Union(ys)) => {
             for y in ys {
+                // リスト同士は要素の型を合わせる（`List[Integer] | List[String]` → `List[Integer | String]`）
+                if let Atom::List(ey) = &y
+                    && let Some(i) = xs.iter().position(|x| matches!(x, Atom::List(_)))
+                {
+                    let Atom::List(ex) = &xs[i] else { unreachable!() };
+                    xs[i] = Atom::List(Box::new(join((**ex).clone(), (**ey).clone())));
+                    continue;
+                }
                 if !xs.iter().any(|x| same_atom(x, &y)) {
                     xs.push(y);
                 }
@@ -89,6 +110,11 @@ fn atom_name(a: &Atom) -> String {
         Atom::Unknown => "_".into(),
         Atom::Inst(t) => t.name.clone(),
         Atom::TypeOf(t) => format!("Type[{}]", t.name),
+        Atom::List(e) => match &**e {
+            Ty::Any => "List".into(),
+            Ty::Union(xs) if xs.is_empty() => "List".into(),
+            e => format!("List[{}]", ty_name(e)),
+        },
     }
 }
 
@@ -101,8 +127,8 @@ fn ty_name(t: &Ty) -> String {
 
 /// 関数の名前空間にあるもの（プログラム全体と prelude を名前で集めたもの）
 enum FnInfo {
-    /// `function`：引数の型
-    Function(Vec<(String, Ty)>),
+    /// `function`：引数の型と戻り値の型（注釈がなければ `Any`）
+    Function(Vec<(String, Ty)>, Ty),
     /// 総称関数：主メソッドの一覧
     Generic(Vec<SMethod>),
     /// 分からない（同じ名前の function と generic がある、ネイティブ関数など）
@@ -112,8 +138,30 @@ enum FnInfo {
 struct SMethod {
     specs: Vec<Ty>,
     variadic: bool,
-    /// アクセサならフィールドの型
+    /// 戻り値の型（アクセサならフィールドの型、注釈があればその型）。None は分からない
     ret: Option<Ty>,
+    /// 要素の型で戻り値が決まる組み込みのリスト関数（`first` など）
+    list_rule: Option<ListRule>,
+}
+
+/// 組み込みのリスト関数の戻り値（第 1 引数のリストの要素の型 `T` から決まる）
+#[derive(Clone, Copy, PartialEq)]
+enum ListRule {
+    /// `List[T]`（`rest` / `reverse` / `sort` / `filter`）
+    Same,
+    /// `List[T | 足した値]`（`push`）
+    Push,
+    /// `T | void`（`first` / `last` / `find`。空なら void）
+    ElemOrVoid,
+}
+
+fn list_rule(name: &str) -> Option<ListRule> {
+    match name {
+        "rest" | "reverse" | "sort" | "filter" => Some(ListRule::Same),
+        "push" => Some(ListRule::Push),
+        "first" | "last" | "find" => Some(ListRule::ElemOrVoid),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -142,6 +190,11 @@ type RecordTy = (Rc<TypeInfo>, Vec<(String, Ty)>);
 /// 条件から分かる「変数 → 型」
 type Facts = Vec<(String, Ty)>;
 
+/// プログラムに書かれた method の（引数, 修飾子, 戻り値の型注釈）
+type MethodDef = (Vec<Param>, Qualifier, Option<TypeExpr>);
+/// プログラムに書かれた function の（引数, 戻り値の型注釈）
+type FunctionDef = (Vec<Param>, Option<TypeExpr>);
+
 struct RecordDef {
     parent: Option<String>,
     fields: Vec<Param>,
@@ -162,6 +215,8 @@ pub struct Checker<'a> {
     quiet: usize,
     /// function / method / ラムダの中にいる深さ（`return` が使えるか）
     fn_depth: usize,
+    /// 一番内側の function / method の（名前, 戻り値の型注釈）。注釈がない関数とラムダは None
+    ret_stack: Vec<Option<(String, Ty)>>,
     /// `error!` が組み込みのままか（そうなら呼び出しの後ろには進まない）
     error_is_builtin: bool,
     /// 関数やラムダの中から代入される `let!` の名前。いつ書き換わるか分からないので絞り込まない
@@ -179,6 +234,7 @@ pub fn check(it: &Interp, stmts: &[Stmt], tail: Option<&Expr>) -> Result<(), Dia
         frames: vec![Frame::default()],
         quiet: 0,
         fn_depth: 0,
+        ret_stack: vec![],
         error_is_builtin: true,
         closure_assigned: HashSet::new(),
         void_pred_is_builtin: true,
@@ -199,8 +255,8 @@ impl<'a> Checker<'a> {
     /// プログラム全体からレコードと関数の定義を集める（入れ子の中も含めて、名前で）。
     /// 多めに集めるほど「メソッドがない」と言いにくくなるので、安全側に倒れる
     fn collect(&mut self, stmts: &[Stmt], tail: Option<&Expr>) {
-        let mut methods: HashMap<String, Vec<(Vec<Param>, Qualifier)>> = HashMap::new();
-        let mut functions: HashMap<String, Vec<Vec<Param>>> = HashMap::new();
+        let mut methods: HashMap<String, Vec<MethodDef>> = HashMap::new();
+        let mut functions: HashMap<String, Vec<FunctionDef>> = HashMap::new();
         let mut generics: HashSet<String> = HashSet::new();
         {
             let mut v = Collector {
@@ -311,14 +367,16 @@ impl<'a> Checker<'a> {
             let info = match fs {
                 Some(defs) if defs.len() == 1 && !has_generic_side && rt.is_none() => FnInfo::Function(
                     defs[0]
+                        .0
                         .iter()
                         .map(|p| (p.name.clone(), self.type_expr(&p.ty)))
                         .collect(),
+                    defs[0].1.as_ref().map(|t| self.type_expr(t)).unwrap_or(Ty::Any),
                 ),
                 Some(_) => FnInfo::Unknown,
                 None => {
                     let mut ms = match &rt {
-                        Some(Value::Generic(g)) => match self.runtime_methods(g) {
+                        Some(Value::Generic(g)) => match self.runtime_methods(&name, g) {
                             Some(ms) => ms,
                             None => {
                                 self.fns.insert(name, FnInfo::Unknown);
@@ -331,12 +389,13 @@ impl<'a> Checker<'a> {
                         }
                         None => vec![],
                     };
-                    for (params, qualifier) in methods.get(&name).into_iter().flatten() {
+                    for (params, qualifier, ret) in methods.get(&name).into_iter().flatten() {
                         if matches!(qualifier, Qualifier::Primary) {
                             ms.push(SMethod {
                                 specs: params.iter().map(|p| self.spec_ty(&p.ty)).collect(),
                                 variadic: false,
-                                ret: None,
+                                ret: ret.as_ref().map(|t| self.type_expr(t)),
+                                list_rule: None,
                             });
                         }
                     }
@@ -345,15 +404,17 @@ impl<'a> Checker<'a> {
                             specs: vec![Ty::one(Atom::Inst(ty.clone()))],
                             variadic: false,
                             ret: Some(fty.clone()),
+                            list_rule: None,
                         });
                     }
                     // `:around` は戻り値を差し替えられるので、一つでもあれば戻り値の型は分からない
                     if methods
                         .get(&name)
-                        .is_some_and(|ds| ds.iter().any(|(_, q)| matches!(q, Qualifier::Around)))
+                        .is_some_and(|ds| ds.iter().any(|(_, q, _)| matches!(q, Qualifier::Around)))
                     {
                         for m in &mut ms {
                             m.ret = None;
+                            m.list_rule = None;
                         }
                     }
                     FnInfo::Generic(ms)
@@ -364,7 +425,7 @@ impl<'a> Checker<'a> {
     }
 
     /// 実行中のインタプリタ（prelude と REPL のグローバル）にある総称関数のメソッド
-    fn runtime_methods(&self, g: &crate::value::Gc<crate::value::Generic>) -> Option<Vec<SMethod>> {
+    fn runtime_methods(&self, name: &str, g: &crate::value::Gc<crate::value::Generic>) -> Option<Vec<SMethod>> {
         let ms = g.methods.borrow();
         // `:around` は戻り値を差し替えられるので、一つでもあれば戻り値の型は分からない
         let around = ms.iter().any(|m| matches!(m.qualifier, Qualifier::Around));
@@ -386,6 +447,10 @@ impl<'a> Checker<'a> {
                     }),
                     // 組み込みの戻り値の型（`indexOf` の `Integer | void` など）
                     (_, Some(specs)) => Some(specs.iter().map(|s| self.ty_of_spec(s)).reduce(join).unwrap_or(Ty::Any)),
+                    _ => None,
+                },
+                list_rule: match &m.imp {
+                    Imp::Native(_) if !around && &*m.module == crate::module::BASE => list_rule(name),
                     _ => None,
                 },
             });
@@ -422,9 +487,37 @@ impl<'a> Checker<'a> {
             Ty::Any
         } else if Rc::ptr_eq(&t, &self.it.types.void) {
             Ty::void()
+        } else if Rc::ptr_eq(&t, &self.it.types.list) {
+            // 要素の型の分からないリスト
+            Ty::one(Atom::List(Box::new(Ty::Any)))
         } else {
             Ty::one(Atom::Inst(t))
         }
+    }
+
+    fn list_of(&self, elem: Ty) -> Ty {
+        Ty::one(Atom::List(Box::new(elem)))
+    }
+
+    /// リストの要素の型（リストの候補の要素を合わせたもの）。void の候補は見ない
+    /// （void は別に C0014 で止めるか、パターンに当てはまらない）。
+    /// `strings` なら String の候補の要素は String（`for` と添字）。それ以外の候補があれば分からない
+    fn elem_of(&self, t: &Ty, strings: bool) -> Ty {
+        let Ty::Union(xs) = t else { return Ty::Any };
+        let mut out = Ty::Union(vec![]);
+        for a in xs {
+            match a {
+                Atom::List(e) => out = join(out, (**e).clone()),
+                Atom::Void => {}
+                Atom::Inst(x) if strings && Rc::ptr_eq(x, &self.it.types.string) => out = join(out, Ty::one(a.clone())),
+                _ => return Ty::Any,
+            }
+        }
+        // 空リストの要素は「来ない」だが、`let! acc = [];` のように後から足すことが多いので分からない扱いにする
+        if out.is_never() {
+            return Ty::Any;
+        }
+        out
     }
 
     /// レコードの型を（親から順に）作る
@@ -533,7 +626,10 @@ impl<'a> Checker<'a> {
                 },
                 _ => Ty::Any,
             },
-            TypeExpr::Apply(n, _) => match self.named(n) {
+            TypeExpr::Apply(n, args) => match self.named(n) {
+                Some(t) if Rc::ptr_eq(&t, &self.it.types.list) && args.len() == 1 => {
+                    self.list_of(self.type_expr(&args[0]))
+                }
                 Some(t) => self.inst(t),
                 None => Ty::Any,
             },
@@ -544,6 +640,21 @@ impl<'a> Checker<'a> {
                 }
                 acc
             }
+        }
+    }
+
+    /// `is` のパターンの型。実行時は `List[T]` の `T` を見ないので捨てる
+    fn pattern_ty(&self, t: &TypeExpr) -> Ty {
+        match self.type_expr(t) {
+            Ty::Union(xs) => Ty::Union(
+                xs.into_iter()
+                    .map(|a| match a {
+                        Atom::List(_) => Atom::List(Box::new(Ty::Any)),
+                        other => other,
+                    })
+                    .collect(),
+            ),
+            Ty::Any => Ty::Any,
         }
     }
 
@@ -564,8 +675,13 @@ impl<'a> Checker<'a> {
     /// a の値が b として通る可能性があるか（実行時には子孫の型かもしれないので、どちら向きの継承でもよい）
     fn atom_compat(&self, a: &Atom, b: &Atom) -> bool {
         let tt = &self.it.types.type_;
+        let list = Atom::Inst(self.it.types.list.clone());
         match (a, b) {
             (Atom::Unknown, _) | (_, Atom::Unknown) => true,
+            // 要素の候補がすべて相手の要素の型に収まること
+            (Atom::List(x), Atom::List(y)) => self.fits(x, y),
+            (Atom::List(_), _) => self.atom_compat(&list, b),
+            (_, Atom::List(_)) => self.atom_compat(a, &list),
             (Atom::Void, Atom::Void) => true,
             (Atom::Inst(x), Atom::Inst(y)) => self.sub(x, y) || self.sub(y, x),
             (Atom::TypeOf(x), Atom::TypeOf(y)) => self.sub(x, y) || self.sub(y, x),
@@ -919,11 +1035,33 @@ impl<'a> Checker<'a> {
                 let b = self.expr(value);
                 return a.is_never() || b.is_never();
             }
-            Stmt::Function { params, body, line, .. } | Stmt::Method { params, body, line, .. } => {
+            Stmt::Function {
+                name,
+                params,
+                ret,
+                body,
+                line,
+            }
+            | Stmt::Method {
+                name,
+                params,
+                ret,
+                body,
+                line,
+                ..
+            } => {
                 for p in params {
                     self.check_type_names(&p.ty, *line, 0);
                 }
+                if let Some(t) = ret {
+                    self.check_type_names(t, *line, 0);
+                }
+                let ret = ret
+                    .as_ref()
+                    .map(|t| self.type_expr(t))
+                    .filter(|t| !matches!(t, Ty::Any));
                 self.enter_fn();
+                self.ret_stack.push(ret.clone().map(|t| (name.clone(), t)));
                 for p in params {
                     let t = self.type_expr(&p.ty);
                     self.bind(&p.name, t, false);
@@ -931,7 +1069,12 @@ impl<'a> Checker<'a> {
                 if matches!(s, Stmt::Method { .. }) {
                     self.bind("callNextMethod", Ty::Any, false);
                 }
-                self.expr(body);
+                let bt = self.expr(body);
+                // 本体の値（最後の式）も戻り値
+                if let Some(rt) = &ret {
+                    self.check_fits_as(&bt, rt, result_expr(body), name, Code::ReturnMismatch);
+                }
+                self.ret_stack.pop();
                 self.exit_fn();
             }
             Stmt::Record {
@@ -983,7 +1126,7 @@ impl<'a> Checker<'a> {
             return;
         }
         let (what, len) = describe(value);
-        if bad.len() == 1 && matches!(bad[0], Atom::Void) && atoms.len() > 1 {
+        if bad.len() == 1 && matches!(bad[0], Atom::Void) && atoms.len() > 1 && code != Code::ReturnMismatch {
             let diag = Diagnostic::new(Code::MaybeVoid, value.line, value.col, len).arg(&what);
             self.report(diag);
         } else {
@@ -1016,10 +1159,12 @@ impl<'a> Checker<'a> {
                 }
             },
             ExprKind::List(xs) => {
+                let mut e = Ty::Union(vec![]);
                 for x in xs {
-                    self.expr(x);
+                    let t = self.expr(x);
+                    e = join(e, t);
                 }
-                Ty::one(Atom::Inst(self.it.types.list.clone()))
+                self.list_of(e)
             }
             ExprKind::RecordLit { name, fields } => {
                 let tys: Vec<Ty> = fields.iter().map(|(_, v)| self.expr(v)).collect();
@@ -1120,7 +1265,8 @@ impl<'a> Checker<'a> {
                 self.not_void(&t, target);
                 let idx = self.expr(index);
                 self.not_void(&idx, index);
-                Ty::Any
+                // 範囲外は実行時のエラーなので、値は要素の型（void は足さない）
+                self.elem_of(&t, true)
             }
             ExprKind::With { target, fields } => {
                 let t = self.expr(target);
@@ -1145,11 +1291,14 @@ impl<'a> Checker<'a> {
                     self.check_type_names(&p.ty, e.line, e.col);
                 }
                 self.enter_fn();
+                // ラムダの中の `return` はラムダから抜けるだけ（外の関数の戻り値ではない）
+                self.ret_stack.push(None);
                 for p in params {
                     let t = self.type_expr(&p.ty);
                     self.bind(&p.name, t, false);
                 }
                 self.expr(body);
+                self.ret_stack.pop();
                 self.exit_fn();
                 Ty::one(Atom::Inst(self.it.types.function.clone()))
             }
@@ -1159,7 +1308,8 @@ impl<'a> Checker<'a> {
                 // 本体は何度も回るので、本体で代入する let! は最初から注釈の型に戻す
                 self.push();
                 self.widen_assigned_in(body);
-                self.bind(var, Ty::Any, false);
+                let e = self.elem_of(&t, true);
+                self.bind(var, e, false);
                 self.expr(body);
                 self.pop();
                 Ty::void()
@@ -1187,8 +1337,13 @@ impl<'a> Checker<'a> {
                 Ty::void()
             }
             ExprKind::Return(value) => {
-                if let Some(v) = value {
-                    self.expr(v);
+                let vt = match value {
+                    Some(v) => self.expr(v),
+                    None => Ty::void(),
+                };
+                if let Some(Some((name, rt))) = self.ret_stack.last().cloned() {
+                    let at = value.as_deref().unwrap_or(e);
+                    self.check_fits_as(&vt, &rt, at, &name, Code::ReturnMismatch);
                 }
                 if self.fn_depth == 0 {
                     let d = Diagnostic::new(Code::ReturnOutside, e.line, e.col, "return".len());
@@ -1330,7 +1485,7 @@ impl<'a> Checker<'a> {
             // 実行時のグローバルだけにある関数（REPL）や、組み込みのネイティブ関数
             return match self.it.globals.lookup_func(name) {
                 Some(Value::Generic(g)) => {
-                    let ms = self.runtime_methods(&g).unwrap_or_default();
+                    let ms = self.runtime_methods(name, &g).unwrap_or_default();
                     self.call_generic(name, &ms, exprs, tys, at)
                 }
                 // import した function：引数の数と注釈（実行時に確かめるもの）を見る
@@ -1347,15 +1502,16 @@ impl<'a> Checker<'a> {
                         let p = self.ty_of_spec(s);
                         self.check_fits(t, &p, exprs[i], &c.params[i].name);
                     }
-                    Ty::Any
+                    c.ret.iter().map(|s| self.ty_of_spec(s)).reduce(join).unwrap_or(Ty::Any)
                 }
                 _ => Ty::Any,
             };
         };
         match info {
             FnInfo::Unknown => Ty::Any,
-            FnInfo::Function(params) => {
+            FnInfo::Function(params, ret) => {
                 let params = params.clone();
+                let ret = ret.clone();
                 if params.len() != tys.len() {
                     let d = Diagnostic::new(Code::Arity, at.line, at.col, 1)
                         .arg(name)
@@ -1367,7 +1523,7 @@ impl<'a> Checker<'a> {
                 for (i, ((pname, p), t)) in params.iter().zip(tys).enumerate() {
                     self.check_fits(t, p, exprs[i], pname);
                 }
-                Ty::Any
+                ret
             }
             FnInfo::Generic(ms) => {
                 // 借用を外すため、いったん作り直す
@@ -1377,6 +1533,7 @@ impl<'a> Checker<'a> {
                         specs: m.specs.clone(),
                         variadic: m.variadic,
                         ret: m.ret.clone(),
+                        list_rule: m.list_rule,
                     })
                     .collect();
                 self.call_generic(name, &ms, exprs, tys, at)
@@ -1433,7 +1590,32 @@ impl<'a> Checker<'a> {
                 return Ty::Any;
             }
         }
-        // 戻り値：当てはまりうるメソッドが全部アクセサなら、フィールドの型
+        // 組み込みのリスト関数（当てはまりうるのが全部同じ規則のとき）は、要素の型から決める
+        let rules: Vec<Option<ListRule>> = ms
+            .iter()
+            .filter(|m| self.possible(m, tys))
+            .map(|m| m.list_rule)
+            .collect();
+        if let Some(Some(r)) = rules.first()
+            && rules.iter().all(|x| *x == Some(*r))
+            && !tys.is_empty()
+        {
+            let e = self.elem_of(&tys[0], false);
+            return match r {
+                ListRule::Same => self.list_of(e),
+                ListRule::Push => match tys.get(1) {
+                    Some(t) if !matches!(e, Ty::Any) => self.list_of(join(e, t.clone())),
+                    _ => self.list_of(Ty::Any),
+                },
+                // 要素の型が分からないなら黙る（`_ | void` にすると、今まで通っていたものが止まる）
+                ListRule::ElemOrVoid => match e {
+                    Ty::Any => Ty::Any,
+                    e => join(e, Ty::void()),
+                },
+            };
+        }
+        // 戻り値：当てはまりうるメソッドの戻り値の型（アクセサのフィールドの型、注釈）を合わせる。
+        // 一つでも分からないものがあれば分からない
         let mut ret = Ty::Union(vec![]);
         for m in ms.iter().filter(|m| self.possible(m, tys)) {
             match &m.ret {
@@ -1707,7 +1889,7 @@ impl<'a> Checker<'a> {
                         vec![(n.clone(), self.minus(&t, &Ty::void()))],
                     ),
                     Pattern::Type { ty, fields, .. } => {
-                        let p = self.type_expr(ty);
+                        let p = self.pattern_ty(ty);
                         let then = self.meet(&t, &p);
                         if fields.is_none() {
                             (vec![(n.clone(), then)], vec![(n.clone(), self.minus(&t, &p))])
@@ -1810,7 +1992,7 @@ impl<'a> Checker<'a> {
         match p {
             Pattern::Bind(n) => out.push((n.clone(), t.clone())),
             Pattern::Type { ty, bind, fields } => {
-                let pt = self.type_expr(ty);
+                let pt = self.pattern_ty(ty);
                 let narrowed = self.meet(t, &pt);
                 if let Some(fs) = fields {
                     let field_tys = match &pt {
@@ -1842,11 +2024,12 @@ impl<'a> Checker<'a> {
                 }
             }
             Pattern::List { items, rest } => {
+                let e = self.elem_of(t, false);
                 for i in items {
-                    self.pattern_binds(i, &Ty::Any, out);
+                    self.pattern_binds(i, &e, out);
                 }
                 if let Some(r) = rest {
-                    out.push((r.clone(), Ty::one(Atom::Inst(self.it.types.list.clone()))));
+                    out.push((r.clone(), self.list_of(e)));
                 }
             }
             _ => {}
@@ -1900,6 +2083,15 @@ impl<'a> Checker<'a> {
                                     if self.sub(x, y) { a.clone() } else { b.clone() }
                                 }
                                 (Atom::Void, _) => a.clone(),
+                                // 要素の型が分かっている方を残す
+                                (Atom::List(x), Atom::List(_)) => {
+                                    if matches!(**x, Ty::Any) {
+                                        b.clone()
+                                    } else {
+                                        a.clone()
+                                    }
+                                }
+                                (Atom::List(_), _) => a.clone(),
                                 _ => b.clone(),
                             };
                         out = join(out, Ty::one(narrower));
@@ -1920,6 +2112,8 @@ impl<'a> Checker<'a> {
                         !ps.iter().any(|b| match (a, b) {
                             (Atom::Void, Atom::Void) => true,
                             (Atom::Inst(x), Atom::Inst(y)) | (Atom::TypeOf(x), Atom::TypeOf(y)) => self.sub(x, y),
+                            (Atom::List(x), Atom::List(y)) => self.fits(x, y),
+                            (Atom::List(_), Atom::Inst(y)) => self.sub(&self.it.types.list, y),
                             _ => false,
                         })
                     })
@@ -1990,6 +2184,14 @@ fn merge_facts(mut a: Vec<(String, Ty)>, b: Vec<(String, Ty)>) -> Vec<(String, T
     a
 }
 
+/// 関数の本体の値を決める式（ブロックの最後の式をたどる）。戻り値の型が合わないときの報告の位置
+fn result_expr(e: &Expr) -> &Expr {
+    match &e.kind {
+        ExprKind::Block(_, Some(t)) => result_expr(t),
+        _ => e,
+    }
+}
+
 fn unwrap_unchecked(s: &Stmt) -> &Stmt {
     match s {
         Stmt::Unchecked { stmt, .. } | Stmt::Export { stmt, .. } => unwrap_unchecked(stmt),
@@ -2058,8 +2260,8 @@ fn describe(e: &Expr) -> (String, usize) {
 
 struct Collector<'c> {
     records: &'c mut HashMap<String, Option<RecordDef>>,
-    methods: &'c mut HashMap<String, Vec<(Vec<Param>, Qualifier)>>,
-    functions: &'c mut HashMap<String, Vec<Vec<Param>>>,
+    methods: &'c mut HashMap<String, Vec<MethodDef>>,
+    functions: &'c mut HashMap<String, Vec<FunctionDef>>,
     generics: &'c mut HashSet<String>,
 }
 
@@ -2072,8 +2274,17 @@ impl Collector<'_> {
                 self.expr(recv);
                 self.expr(value);
             }
-            Stmt::Function { name, params, body, .. } => {
-                self.functions.entry(name.clone()).or_default().push(params.clone());
+            Stmt::Function {
+                name,
+                params,
+                ret,
+                body,
+                ..
+            } => {
+                self.functions
+                    .entry(name.clone())
+                    .or_default()
+                    .push((params.clone(), ret.clone()));
                 self.expr(body);
             }
             Stmt::Generic { name, .. } => {
@@ -2083,13 +2294,14 @@ impl Collector<'_> {
                 name,
                 qualifier,
                 params,
+                ret,
                 body,
                 ..
             } => {
                 self.methods
                     .entry(name.clone())
                     .or_default()
-                    .push((params.clone(), qualifier.clone()));
+                    .push((params.clone(), qualifier.clone(), ret.clone()));
                 self.expr(body);
             }
             Stmt::Record {

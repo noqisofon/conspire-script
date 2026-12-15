@@ -1012,3 +1012,223 @@ fn let_bang_narrowing_is_undone_where_it_can_change() {
     );
     rejects("let s = 'a'; { s = 'b'; let! s = 1; }", Code::LetReassign);
 }
+
+// ---------------------------------------------------------------- 戻り値の型
+
+#[test]
+fn return_annotation_types_the_call() {
+    // 注釈の型が呼び出しの型になる
+    run("function name(): String { 'ぴよ' } let n: Integer = name().length; console.log(n);");
+    let msg = rejects(
+        "function piyoCount(): Integer { 1 } let s: String = piyoCount();",
+        Code::TypeMismatch,
+    );
+    assert!(msg.contains("`s` should be String, but it is Integer"), "{}", msg);
+    // T | void を返すなら、使う前に is で確かめる
+    rejects(
+        "function lookUp(c: Boolean): String | void { if c { 'a' } } lookUp(true).length;",
+        Code::MaybeVoid,
+    );
+    run("function lookUp(c: Boolean): String | void { if c { 'a' } }
+        let s = lookUp(true);
+        if s is void { console.log('なし'); } else { console.log(s.length); }");
+    // method の注釈も呼び出しの型になる（当てはまりうるメソッドの戻り値を合わせる）
+    rejects(
+        "record Piyo { name: String }
+        method greet(p: Piyo): String { 'ぴよ' }
+        let n: Integer = Piyo { name: 'a' }.greet;",
+        Code::TypeMismatch,
+    );
+    // 注釈のないメソッドが一つでも当てはまりうるなら分からない（黙る）
+    run("record Piyo { name: String }
+        record Wall { h: Integer }
+        method greet(p: Piyo): String { 'ぴよ' }
+        method greet(w: Wall) { 1 }
+        function g(x) { let n: Integer = x.greet; n }
+        console.log(g(Wall { h: 1 }));");
+}
+
+#[test]
+fn return_values_must_fit_the_annotation() {
+    // 本体の最後の式
+    let msg = rejects("function f(): String { 1 }", Code::ReturnMismatch);
+    assert!(
+        msg.contains("`f` should return String, but it returns Integer"),
+        "{}",
+        msg
+    );
+    assert!(msg.contains("test.csp:1:24"), "{}", msg);
+    // return の値
+    let msg = rejects(
+        "function f(n: Integer): String {\n  if n > 0 { return n; }\n  'x'\n}",
+        Code::ReturnMismatch,
+    );
+    assert!(msg.contains("test.csp:2:21"), "{}", msg);
+    // 値のない return は void
+    rejects("function f(): String { return; }", Code::ReturnMismatch);
+    // else のない if は void かもしれない
+    let msg = rejects("function f(c: Boolean): String { if c { 'a' } }", Code::ReturnMismatch);
+    assert!(msg.contains("returns void"), "{}", msg);
+    // method も同じ
+    rejects("method speak(n: Integer): String { n }", Code::ReturnMismatch);
+    // 早期リターンの後ろは、残った枝の型
+    run(
+        "function len(c: Boolean): Integer { let s = if c { 'ab' }; if s is void { return 0; } s.length } console.log(len(true));",
+    );
+    // void を返すと宣言すれば、最後が文でもよい
+    run("function hello(): void { console.log('こんにちは'); } hello();");
+    // ラムダの中の return はラムダから抜けるだけ（外の関数の戻り値ではない）
+    run("function f(): String { let g = () => { return 1; }; console.log(g()); 'a' } console.log(f());");
+    // 分からない値は黙る（実行時に確かめる）
+    run("function f(x): String { x } console.log(f('a'));");
+    // 必ず抜けるなら何も返さない
+    run("function f(): String { error!('だめ') } console.log(1);");
+}
+
+#[test]
+fn return_annotation_is_checked_at_runtime() {
+    let msg = runtime_error("@unchecked(\"テスト\") function f(): String { 1 } f();");
+    assert!(
+        msg.contains("`f` は String を返すはずですが、Integer を返しました"),
+        "{}",
+        msg
+    );
+    // 実行時でも T | void は通る
+    assert_eq!(
+        run("function f(c: Boolean): String | void { if c { 'a' } } console.log(f(false)); console.log(f(true));"),
+        "void\na\n"
+    );
+    // 末尾呼び出しの先の値も確かめる
+    let msg = runtime_error(
+        "function g(x) { x }
+        @unchecked(\"テスト\") function f(x): String { g(x) }
+        f(1);",
+    );
+    assert!(msg.contains("`f` は String を返すはず"), "{}", msg);
+    // method も（callNextMethod の先から返った値も）
+    let msg = runtime_error(
+        "record Piyo { name: String }
+        @unchecked(\"テスト\") method speak(p: Piyo): Integer { p.name }
+        Piyo { name: 'a' }.speak;",
+    );
+    assert!(msg.contains("`speak` は Integer を返すはず"), "{}", msg);
+}
+
+#[test]
+fn return_annotation_keeps_tail_calls() {
+    // 注釈つきの末尾再帰でもスタックが溢れない（同じ注釈は一つにまとめる）
+    assert_eq!(
+        run("function down(n: Integer): Integer { if n > 0 { down(n - 1) } else { 0 } } console.log(down(100000));"),
+        "0\n"
+    );
+    assert_eq!(
+        run(
+            "function even?(n: Integer): Boolean { if n > 0 { odd?(n - 1) } else { true } }
+            function odd?(n: Integer): Boolean { if n > 0 { even?(n - 1) } else { false } }
+            console.log(even?(100001));"
+        ),
+        "false\n"
+    );
+}
+
+#[test]
+fn return_annotation_type_names_are_checked() {
+    let msg = rejects("function f(): Strng { 'a' }", Code::Undefined);
+    assert!(msg.contains("String"), "{}", msg);
+}
+
+#[test]
+fn return_types_from_imports_and_repl() {
+    // REPL で前に定義した function / method の戻り値の型も使う
+    let mut it = Interp::new("test.csp");
+    eval_repl(&mut it, "function name(): String { 'a' }").unwrap();
+    eval_repl(&mut it, "record Piyo { size: Integer }").unwrap();
+    eval_repl(&mut it, "method big(p: Piyo): Integer { p.size * 2 }").unwrap();
+    let e = eval_repl(&mut it, "let n: Integer = name();")
+        .err()
+        .expect("止まるはず");
+    assert_eq!(e.code, Code::TypeMismatch);
+    let e = eval_repl(&mut it, "let s: String = Piyo { size: 1 }.big;")
+        .err()
+        .expect("止まるはず");
+    assert_eq!(e.code, Code::TypeMismatch);
+    eval_repl(&mut it, "let s: String = name();").unwrap();
+}
+
+// ---------------------------------------------------------------- リストの要素の型
+
+#[test]
+fn list_element_types_are_checked() {
+    let msg = rejects("let xs: List[Integer] = ['a'];", Code::TypeMismatch);
+    assert!(
+        msg.contains("`xs` should be List[Integer], but it is List[String]"),
+        "{}",
+        msg
+    );
+    let msg = rejects(
+        "function sum(xs: List[Integer]) { xs } sum([1, 'a']);",
+        Code::TypeMismatch,
+    );
+    assert!(msg.contains("List[Integer | String]"), "{}", msg);
+    // 空リストはどの要素の型でもよい
+    run("let xs: List[String] = []; console.log(xs);");
+    // 要素の型の分からないリスト（注釈なし・組み込みの戻り値）は黙る
+    run("let xs: List[Integer] = [1, 2].map((x) => x + 1); console.log(xs);");
+    run("function f(xs: List) { let ys: List[Integer] = xs; ys } console.log(f([1]));");
+    // 共変：List[Piyo] は List[Bird] として通る（リストは書き換えられない）
+    run("record Bird { name: String }
+        record Piyo : Bird { size: Integer }
+        let bs: List[Bird] = [Piyo { name: 'p', size: 1 }];
+        console.log(bs.length);");
+    // 入れ子
+    rejects("let xss: List[List[Integer]] = [[1], ['a']];", Code::TypeMismatch);
+    // 戻り値の注釈と組み合わせて
+    rejects("function names(): List[String] { [1, 2] }", Code::ReturnMismatch);
+    // method の引数（どのメソッドも受け取れない）
+    rejects("method total(xs: List[Integer]) { 0 } total(['a']);", Code::NoMethod);
+}
+
+#[test]
+fn list_elements_carry_their_type() {
+    // for の変数
+    rejects("let xs = [1, 2]; for x in xs { x.length; }", Code::NoMethod);
+    run("let xs = ['ab', 'c']; for x in xs { console.log(x.length); }");
+    // 添字（範囲外は実行時のエラーなので void は足さない）
+    rejects("let xs = ['a']; let n: Integer = xs[0];", Code::TypeMismatch);
+    run("let xs = [[1, 2]]; console.log(xs[0][1] + 1);");
+    // 文字列の添字と for は String
+    rejects("let s = 'abc'; let n: Integer = s[0];", Code::TypeMismatch);
+    // リストのパターン
+    rejects(
+        "let xs: List[String] = ['a']; if xs is [x, ...rest] { let n: Integer = x; }",
+        Code::TypeMismatch,
+    );
+    run(
+        "function sum(ns: List[Integer]): Integer { if ns is [n, ...rest] { n + sum(rest) } else { 0 } }
+        console.log(sum([1, 2, 3]));",
+    );
+    // void かもしれないリストを is で確かめた後も要素の型は残る
+    rejects(
+        "let c = 1; let xs: List[String] | void = if eq?(c, 1) { ['a'] };
+        if xs is List ys { let n: Integer = ys[0]; }",
+        Code::TypeMismatch,
+    );
+}
+
+#[test]
+fn builtin_list_functions_keep_the_element_type() {
+    // first / last / find は空なら void
+    rejects("let xs = [1, 2]; xs.first + 1;", Code::MaybeVoid);
+    rejects("let xs = ['a']; xs.find((x) => true).length;", Code::MaybeVoid);
+    run("let xs = [1, 2]; let x = xs.first; if x is void { 0 } else { console.log(x + 1); }");
+    // rest / reverse / sort / filter は同じ要素の型
+    rejects("let xs: List[String] = [1, 2].rest.reverse.sort;", Code::TypeMismatch);
+    rejects("let xs: List[String] = [1].filter((x) => true);", Code::TypeMismatch);
+    // push は足した値の型も入る
+    rejects("let xs: List[Integer] = [1].push('a');", Code::TypeMismatch);
+    run("let xs: List[Integer] = [1].push(2); console.log(xs);");
+    // 要素の型の分からないリストの first は今まで通り黙る
+    run("function f(xs: List) { xs.first + 1 } console.log(f([1]));");
+    // 利用者が同じ条件のメソッドで置き換えたら、組み込みの意味とは限らないので黙る
+    run("method first(xs: List) { 0 } let xs = ['a']; console.log(xs.first + 1);");
+}

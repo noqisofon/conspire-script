@@ -440,11 +440,31 @@ impl Interp {
     fn call_closure(&mut self, c: Gc<Closure>, args: Vec<Value>, next: Option<Gc<NextMethod>>, line: u32) -> R<Value> {
         let env = self.bind_params(&c, args, line, next)?;
         let r = self.eval_t(&c.body, &env);
-        match self.caught_return(r).map_err(|d| d.in_file(&c.module))? {
-            Flow::Value(v) => Ok(v),
+        let v = match self.caught_return(r).map_err(|d| d.in_file(&c.module))? {
+            Flow::Value(v) => v,
             // 本体の末尾で書いた呼び出しなので、そのエラーはこの関数のファイルのもの
-            Flow::Tail(f, a, l) => self.apply(f, a, l).map_err(|d| d.in_file(&c.module)),
+            Flow::Tail(f, a, l) => self.apply(f, a, l).map_err(|d| d.in_file(&c.module))?,
+        };
+        self.check_ret(&RetCheck::of(&c), &v)?;
+        Ok(v)
+    }
+
+    /// 戻り値の型注釈を確かめる
+    fn check_ret(&self, r: &RetCheck, v: &Value) -> R<()> {
+        if r.specs.is_empty() || r.specs.iter().any(|s| self.spec_matches(s, v)) {
+            return Ok(());
         }
+        let want: Vec<String> = r.specs.iter().map(spec_name).collect();
+        Err(Diagnostic::runtime(
+            format!(
+                "`{}` は {} を返すはずですが、{} を返しました",
+                r.name,
+                want.join(" | "),
+                self.type_of(v).name
+            ),
+            r.line,
+        )
+        .in_file(&r.module))
     }
 
     /// 関数の本体を評価した結果のうち、`return` で抜けてきたものを普通の値（か末尾呼び出し）に戻す
@@ -569,7 +589,24 @@ impl Interp {
     }
 
     /// 呼び出し。末尾呼び出しはここで回る。
-    pub fn apply(&mut self, mut f: Value, mut args: Vec<Value>, mut line: u32) -> R<Value> {
+    pub fn apply(&mut self, f: Value, args: Vec<Value>, line: u32) -> R<Value> {
+        // 末尾呼び出しで回る間に通った関数の戻り値の型注釈。最後の値はどれの戻り値でもあるので、全部で確かめる。
+        // 同じ注釈は一つにまとめるので、末尾再帰でも溜まらない（定数の空間のまま）
+        let mut pending: Vec<RetCheck> = vec![];
+        let v = self.apply_loop(f, args, line, &mut pending)?;
+        for r in &pending {
+            self.check_ret(r, &v)?;
+        }
+        Ok(v)
+    }
+
+    fn apply_loop(
+        &mut self,
+        mut f: Value,
+        mut args: Vec<Value>,
+        mut line: u32,
+        pending: &mut Vec<RetCheck>,
+    ) -> R<Value> {
         let mut next: Option<Gc<NextMethod>> = None;
         // 末尾呼び出しで回っているときの、呼び出しを書いた関数のファイル。
         // 引数の検査・ディスパッチ・組み込み関数のエラーは、呼び出しを書いた所のもの
@@ -586,6 +623,13 @@ impl Interp {
             match f {
                 Value::Closure(c) => {
                     let env = at_caller!(self.bind_params(&c, args, line, next.take()))?;
+                    if !c.ret.is_empty()
+                        && !pending.iter().any(|r| {
+                            r.specs.len() == c.ret.len() && r.specs.iter().zip(&c.ret).all(|(a, b)| same_spec(a, b))
+                        })
+                    {
+                        pending.push(RetCheck::of(&c));
+                    }
                     // 本体の中のエラーは、関数を定義したファイルのもの
                     let r = self.eval_t(&c.body, &env);
                     match self.caught_return(r).map_err(|d| d.in_file(&c.module))? {
@@ -709,15 +753,18 @@ impl Interp {
         out
     }
 
-    fn make_closure(
-        &self,
-        name: &str,
-        params: &[Param],
-        body: &Rc<Expr>,
-        env: &Env,
-        line: u32,
-        check: bool,
-    ) -> R<Gc<Closure>> {
+    fn make_closure(&self, name: &str, sig: Sig, body: &Rc<Expr>, env: &Env, line: u32, check: bool) -> R<Gc<Closure>> {
+        let Sig { params, ret } = sig;
+        let ret = match ret {
+            None | Some(TypeExpr::Any) => vec![],
+            Some(TypeExpr::Union(alts)) => alts.iter().map(|a| self.spec_of(a, env, line)).collect::<R<Vec<_>>>()?,
+            Some(t) => vec![self.spec_of(t, env, line)?],
+        };
+        let ret = if ret.iter().any(|s| matches!(s, Spec::Any)) {
+            vec![]
+        } else {
+            ret
+        };
         let checks = if check && params.iter().any(|p| !matches!(p.ty, TypeExpr::Any)) {
             params
                 .iter()
@@ -734,6 +781,7 @@ impl Interp {
             env: env.clone(),
             line,
             checks,
+            ret,
             module: self.module.clone(),
         }))
     }
@@ -825,10 +873,21 @@ impl Interp {
             Stmt::Function {
                 name,
                 params,
+                ret,
                 body,
                 line,
             } => {
-                let c = self.make_closure(name, params, body, env, *line, true)?;
+                let c = self.make_closure(
+                    name,
+                    Sig {
+                        params,
+                        ret: ret.as_ref(),
+                    },
+                    body,
+                    env,
+                    *line,
+                    true,
+                )?;
                 if matches!(env.funcs.borrow().get(name), Some(Value::Generic(_))) {
                     return Err(Diagnostic::runtime(
                         format!(
@@ -853,6 +912,7 @@ impl Interp {
                 name,
                 qualifier,
                 params,
+                ret,
                 body,
                 line,
                 ..
@@ -862,7 +922,19 @@ impl Interp {
                     .iter()
                     .map(|p| self.spec_of(&p.ty, env, *line))
                     .collect::<R<Vec<_>>>()?;
-                let c = self.make_closure(name, params, body, env, *line, false)?;
+                let c = self.make_closure(
+                    name,
+                    Sig {
+                        params,
+                        ret: ret.as_ref(),
+                    },
+                    body,
+                    env,
+                    *line,
+                    false,
+                )?;
+                // 戻り値の型注釈は、import した側の静的検査にも見せる
+                let ret_specs = if c.ret.is_empty() { None } else { Some(c.ret.clone()) };
                 let mut ms = g.methods.borrow_mut();
                 let same = |m: &Method| {
                     std::mem::discriminant(&m.qualifier) == std::mem::discriminant(qualifier)
@@ -940,7 +1012,7 @@ impl Interp {
                     qualifier: qualifier.clone(),
                     imp: Imp::Closure(c),
                     line: *line,
-                    ret: None,
+                    ret: ret_specs,
                     module: self.module.clone(),
                 });
             }
@@ -1309,7 +1381,7 @@ impl Interp {
             }
             ExprKind::Block(stmts, tail) => return self.eval_block(stmts, tail, env),
             ExprKind::Lambda { params, body } => {
-                Value::Closure(self.make_closure("(lambda)", params, body, env, e.line, true)?)
+                Value::Closure(self.make_closure("(lambda)", Sig { params, ret: None }, body, env, e.line, true)?)
             }
             ExprKind::For { var, iter, body } => {
                 let it = self.eval(iter, env)?;
@@ -1455,6 +1527,31 @@ impl Interp {
                 format!("{} と {} は比較できません", self.type_of(a).name, self.type_of(b).name),
                 line,
             )),
+        }
+    }
+}
+
+/// 関数の引数と戻り値の型注釈
+struct Sig<'a> {
+    params: &'a [Param],
+    ret: Option<&'a TypeExpr>,
+}
+
+/// 戻り値の型注釈の検査（末尾呼び出しの間、持ち歩く）
+struct RetCheck {
+    specs: Vec<Spec>,
+    name: String,
+    line: u32,
+    module: Rc<str>,
+}
+
+impl RetCheck {
+    fn of(c: &Closure) -> RetCheck {
+        RetCheck {
+            specs: c.ret.clone(),
+            name: c.name.clone(),
+            line: c.line,
+            module: c.module.clone(),
         }
     }
 }
