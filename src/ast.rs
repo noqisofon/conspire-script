@@ -176,6 +176,8 @@ pub enum Stmt {
     Function {
         name: String,
         params: Vec<Param>,
+        /// 戻り値の型注釈（`function f(x): String { ... }`）。書かなければ None
+        ret: Option<TypeExpr>,
         body: Rc<Expr>,
         line: u32,
     },
@@ -189,6 +191,8 @@ pub enum Stmt {
         name: String,
         qualifier: Qualifier,
         params: Vec<Param>,
+        /// 戻り値の型注釈（`method speak(self: Piyo): String { ... }`）。書かなければ None
+        ret: Option<TypeExpr>,
         body: Rc<Expr>,
         doc: Option<String>,
         line: u32,

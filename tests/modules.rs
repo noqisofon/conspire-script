@@ -737,3 +737,27 @@ fn dependency_cannot_replace_builtin_void_method_via_capital_void() {
     let d = fails(&dir, "main.csp", Code::Runtime);
     assert!(msg(&d).contains("実行するファイルだけ"), "{}", msg(&d));
 }
+
+#[test]
+fn imported_return_types_are_used_by_the_checker() {
+    let dir = files(
+        "imported_return_types",
+        &[
+            (
+                "honi.csp",
+                "export function boneName(): String { 'ほね' }
+                export record Bone { size: Integer }
+                export method weight(b: Bone): Integer { b.size * 2 }",
+            ),
+            ("main.csp", "import 'honi'; let n: Integer = boneName();"),
+            ("main2.csp", "import 'honi'; let s: String = Bone { size: 1 }.weight;"),
+            (
+                "ok.csp",
+                "import 'honi'; console.log(boneName().length + Bone { size: 2 }.weight);",
+            ),
+        ],
+    );
+    fails(&dir, "main.csp", Code::TypeMismatch);
+    fails(&dir, "main2.csp", Code::TypeMismatch);
+    assert_eq!(run(&dir, "ok.csp"), "6\n");
+}

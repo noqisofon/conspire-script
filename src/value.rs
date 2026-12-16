@@ -188,6 +188,8 @@ pub struct Closure {
     pub line: u32,
     /// `function` の引数の型注釈（実行時に確かめる）。空なら確かめない
     pub checks: Vec<Spec>,
+    /// 戻り値の型注釈（候補の union）。空なら確かめない
+    pub ret: Vec<Spec>,
     /// 定義したモジュール（エラーの場所と `.WHO` に使う）
     pub module: Rc<str>,
 }

@@ -670,9 +670,18 @@ fn walk_stmt(s: &mut Stmt, f: &mut impl FnMut(&mut String, Role)) {
             f(name, Role::Item);
             walk_expr(value, f);
         }
-        Stmt::Function { name, params, body, .. } => {
+        Stmt::Function {
+            name,
+            params,
+            ret,
+            body,
+            ..
+        } => {
             f(name, Role::Item);
             walk_params(params, f);
+            if let Some(t) = ret {
+                walk_type(t, f);
+            }
             walk_body(body, f);
         }
         Stmt::Generic { name, params, .. } => {
@@ -681,9 +690,18 @@ fn walk_stmt(s: &mut Stmt, f: &mut impl FnMut(&mut String, Role)) {
                 f(p, Role::Item);
             }
         }
-        Stmt::Method { name, params, body, .. } => {
+        Stmt::Method {
+            name,
+            params,
+            ret,
+            body,
+            ..
+        } => {
             f(name, Role::Item);
             walk_params(params, f);
+            if let Some(t) = ret {
+                walk_type(t, f);
+            }
             walk_body(body, f);
         }
         Stmt::Record {

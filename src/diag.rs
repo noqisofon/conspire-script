@@ -31,6 +31,7 @@ pub enum Code {
     MissingField,
     FieldTypeMismatch,
     ReturnOutside,
+    ReturnMismatch,
 }
 
 impl Code {
@@ -60,6 +61,7 @@ impl Code {
             Code::MissingField => "C0021",
             Code::FieldTypeMismatch => "C0022",
             Code::ReturnOutside => "C0023",
+            Code::ReturnMismatch => "C0024",
             Code::Runtime => "C1000",
         }
     }
@@ -89,6 +91,7 @@ impl Code {
             Code::MissingField,
             Code::FieldTypeMismatch,
             Code::ReturnOutside,
+            Code::ReturnMismatch,
         ]
     }
 
@@ -121,6 +124,7 @@ impl Code {
             Code::MissingField => "`{}` is missing field(s) {}.",
             Code::FieldTypeMismatch => "`{}` should be {}, but it is {}.",
             Code::ReturnOutside => "`return` can only be used inside a function, method or lambda.",
+            Code::ReturnMismatch => "`{}` should return {}, but it returns {}.",
             Code::Syntax | Code::Runtime | Code::Module => "{}",
         }
     }
@@ -167,7 +171,10 @@ impl Code {
                 "`{}` は void かもしれません。\n`else` のない `if` や `T | void` の値は、使う前に `is` で確かめてください。\n  if x is void { ... } else { x.length }\n  if x is String s { s.length }\n  x.orElse('なし')\n実行してみないと分からない場合は、`@unchecked(\"理由\")` を付けると実行時の検査に任せられます。"
             }
             Code::TypeMismatch => {
-                "`{}` は {} と宣言されていますが、ここでは {} です。\n型注釈は実行時にも確かめられるので、このままでは実行中に止まります。"
+                "`{}` は {} と宣言されていますが、ここでは {} です。\n型注釈は実行時にも確かめられるので、このままでは実行中に止まります。\n（`List[T]` の `T` だけは実行時には確かめていないので、このまま進むと注釈と違う要素が入ります）"
+            }
+            Code::ReturnMismatch => {
+                "`{}` は {} を返すと宣言されていますが、ここでは {} を返しています。\n戻り値の型注釈（`function f(x): String { ... }`）は、`return` の値と本体の最後の式の両方に効きます。\n実行時にも確かめられるので、このままでは実行中に止まります。"
             }
             Code::NoMethod => {
                 "`{}` を受け取るメソッドがありません。\n`x.f(a)` は `f(x, a)` の書き換えで、どのメソッドに飛ぶかは引数の型で決まります。\n足りなければ `method` を足してください。\n型は `conspire interrogate` や `f.HOW` で確かめられます。"

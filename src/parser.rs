@@ -380,10 +380,12 @@ impl Parser {
                 self.advance();
                 let name = self.ident("関数名")?;
                 let params = self.params()?;
+                let ret = self.ret_type()?;
                 let body = Rc::new(self.block()?);
                 Ok(StmtOrTail::Stmt(Stmt::Function {
                     name,
                     params,
+                    ret,
                     body,
                     line: t.line,
                 }))
@@ -418,11 +420,13 @@ impl Parser {
                     Qualifier::Primary
                 };
                 let params = self.params()?;
+                let ret = self.ret_type()?;
                 let body = Rc::new(self.block()?);
                 Ok(StmtOrTail::Stmt(Stmt::Method {
                     name,
                     qualifier,
                     params,
+                    ret,
                     body,
                     doc: None,
                     line: t.line,
@@ -654,6 +658,15 @@ impl Parser {
         }
         self.expect(&Tok::RParen, "`)`")?;
         Ok(out)
+    }
+
+    /// 引数の後ろの戻り値の型注釈（`): String`）。なければ None
+    fn ret_type(&mut self) -> PResult<Option<TypeExpr>> {
+        if self.eat(&Tok::Colon) {
+            Ok(Some(self.type_expr()?))
+        } else {
+            Ok(None)
+        }
     }
 
     // ----------------------------------------------------------------- types
